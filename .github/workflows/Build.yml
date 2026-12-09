@@ -551,7 +551,6 @@ jobs:
           cat > "$P/app/src/main/java/com/mohu/game/MainActivity.java" <<'EOF'
           package com.mohu.game;
 
-          import android.app.Instrumentation;
           import android.app.NativeActivity;
           import android.content.Intent;
           import android.graphics.Color;
@@ -560,6 +559,7 @@ jobs:
           import android.os.Build;
           import android.os.Bundle;
           import android.os.Environment;
+          import android.os.SystemClock;
           import android.provider.Settings;
           import android.view.Gravity;
           import android.view.KeyEvent;
@@ -573,14 +573,12 @@ jobs:
           import java.io.File;
           import java.io.FileOutputStream;
           import java.io.InputStream;
-          import java.util.concurrent.ExecutorService;
-          import java.util.concurrent.Executors;
 
           public class MainActivity extends NativeActivity {
               private static final String GAME_DIR = "/storage/emulated/0/mohu";
-              private final ExecutorService keySender = Executors.newSingleThreadExecutor();
               private FrameLayout touchOverlay;
               private boolean controlsVisible = true;
+              private boolean permissionRequested = false;
 
               private boolean hasStoragePermission() {
                   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
@@ -590,6 +588,8 @@ jobs:
               }
 
               private void requestStorage() {
+                  if (permissionRequested) return;
+                  permissionRequested = true;
                   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                       try {
                           Intent i = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
@@ -621,16 +621,14 @@ jobs:
                   }
               }
 
-              private void sendKey(final int keyCode, final boolean down) {
-                  keySender.execute(new Runnable() {
+              private void sendKeyDirect(final int keyCode, final boolean down) {
+                  runOnUiThread(new Runnable() {
                       @Override
                       public void run() {
-                          try {
-                              Instrumentation inst = new Instrumentation();
-                              inst.sendKeySync(new KeyEvent(
-                                      down ? KeyEvent.ACTION_DOWN : KeyEvent.ACTION_UP,
-                                      keyCode));
-                          } catch (Throwable ignored) { }
+                          long now = SystemClock.uptimeMillis();
+                          int action = down ? KeyEvent.ACTION_DOWN : KeyEvent.ACTION_UP;
+                          KeyEvent ev = new KeyEvent(now, now, action, keyCode, 0);
+                          dispatchKeyEvent(ev);
                       }
                   });
               }
@@ -657,11 +655,11 @@ jobs:
                           int action = event.getActionMasked();
                           if (action == MotionEvent.ACTION_DOWN) {
                               v.setAlpha(0.65f);
-                              sendKey(keyCode, true);
+                              sendKeyDirect(keyCode, true);
                               return true;
                           } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                               v.setAlpha(1.0f);
-                              sendKey(keyCode, false);
+                              sendKeyDirect(keyCode, false);
                               return true;
                           }
                           return false;
@@ -790,10 +788,21 @@ jobs:
                   if (Build.VERSION.SDK_INT >= 28)
                       getWindow().getAttributes().layoutInDisplayCutoutMode =
                           WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
-                  if (hasStoragePermission()) seedConfig();
-                  else requestStorage();
+                  if (hasStoragePermission()) {
+                      seedConfig();
+                  } else {
+                      requestStorage();
+                  }
                   super.onCreate(b);
                   setupTouchControls();
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  if (hasStoragePermission()) {
+                      seedConfig();
+                  }
               }
 
               @Override
@@ -804,12 +813,6 @@ jobs:
                           View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
                           | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
                           | View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
-              }
-
-              @Override
-              protected void onDestroy() {
-                  keySender.shutdownNow();
-                  super.onDestroy();
               }
           }
           EOF
@@ -886,12 +889,28 @@ jobs:
 
           add_subdirectory(${ROOT} game-build)
 
-          if(NOT TARGET psx-runtime)
-            message(FATAL_ERROR "psx-runtime target was not created")
+          set(_game_lib "")
+          if(TARGET Medal_of_Honor_Underground_Recompiled)
+            set(_game_lib Medal_of_Honor_Underground_Recompiled)
+          elseif(TARGET psx-runtime)
+            set(_game_lib psx-runtime)
           endif()
-          target_sources(psx-runtime PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/android_entry.c)
-          target_compile_definitions(psx-runtime PRIVATE GAME_DIR="${GAME_DIR}")
-          target_link_libraries(psx-runtime PRIVATE GLESv3 EGL android log m dl)
+
+          if(TARGET psx-runtime)
+            target_sources(psx-runtime PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/android_entry.c)
+            target_compile_definitions(psx-runtime PRIVATE GAME_DIR="${GAME_DIR}")
+            target_link_libraries(psx-runtime PRIVATE GLESv3 EGL android log m dl)
+          endif()
+
+          if(NOT TARGET main)
+            add_library(main SHARED ${CMAKE_CURRENT_SOURCE_DIR}/android_entry.c)
+            target_compile_definitions(main PRIVATE GAME_DIR="${GAME_DIR}")
+            if(_game_lib)
+              target_link_libraries(main PRIVATE ${_game_lib} GLESv3 EGL android log m dl)
+            else()
+              target_link_libraries(main PRIVATE GLESv3 EGL android log m dl)
+            endif()
+          endif()
           EOF
           find "$P" -type f | sort
 
