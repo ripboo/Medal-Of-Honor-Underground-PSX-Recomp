@@ -158,12 +158,12 @@ jobs:
           text = p.read_text(encoding="utf-8")
 
           if "makecontext" in text or "getcontext" in text or "swapcontext" in text:
-              compat_block = """#if defined(__ANDROID__) || !defined(__GLIBC__)
+              top_includes = """#include <string.h>
+          #if defined(__ANDROID__) || !defined(__GLIBC__)
           #include <setjmp.h>
           #include <signal.h>
           #include <stdint.h>
           #include <stdlib.h>
-          #include <string.h>
 
           typedef struct mohu_ucontext_s {
               sigjmp_buf jb;
@@ -175,8 +175,10 @@ jobs:
               int initialized;
           } mohu_ucontext_t;
 
-          #undef ucontext_t
-          #define ucontext_t mohu_ucontext_t
+          #ifndef MOHU_UCONTEXT_DEFINED
+          #define MOHU_UCONTEXT_DEFINED 1
+          typedef mohu_ucontext_t ucontext_t;
+          #endif
 
           static __thread mohu_ucontext_t *mohu_boot_ctx = NULL;
           static __thread sigjmp_buf *mohu_boot_return_jb = NULL;
@@ -267,10 +269,8 @@ jobs:
           #include <ucontext.h>
           #endif
           """
-              if "#include <ucontext.h>" in text:
-                  text = text.replace("#include <ucontext.h>", compat_block, 1)
-              else:
-                  text = compat_block + "\n" + text
+              text = text.replace("#include <ucontext.h>", "")
+              text = top_includes + "\n" + text
               p.write_text(text, encoding="utf-8")
               print("Patched psx_fiber.c for Android without ucontext.h")
           else:
