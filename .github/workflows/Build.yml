@@ -398,6 +398,13 @@ jobs:
           add_subdirectory(${DEPS_DIR}/SDL2 SDL2-build)
           include_directories(${DEPS_DIR}/SDL2/include)
 
+          if(TARGET SDL2)
+            get_target_property(_sdl_iface_ver SDL2 INTERFACE_SDL_VERSION)
+            if(_sdl_iface_ver)
+              set(SDL_VERSION "${_sdl_iface_ver}" CACHE STRING "" FORCE)
+            endif()
+          endif()
+
           set(PSXRECOMP_ROOT "${ROOT}/psxrecomp" CACHE PATH "" FORCE)
           set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
           set(PSX_SDL3 OFF CACHE BOOL "" FORCE)
@@ -443,6 +450,12 @@ jobs:
 
           if(NOT TARGET psx-runtime)
             message(FATAL_ERROR "psx-runtime target was not created")
+          endif()
+          if(TARGET SDL2)
+            get_target_property(_sdl_iface_ver SDL2 INTERFACE_SDL_VERSION)
+            if(_sdl_iface_ver)
+              set_property(TARGET psx-runtime PROPERTY SDL_VERSION "${_sdl_iface_ver}")
+            endif()
           endif()
           target_sources(psx-runtime PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/android_entry.c)
           target_compile_definitions(psx-runtime PRIVATE GAME_DIR="${GAME_DIR}")
