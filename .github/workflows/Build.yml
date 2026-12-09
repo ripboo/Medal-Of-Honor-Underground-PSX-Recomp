@@ -319,6 +319,32 @@ jobs:
           print("Patched launcher_imgui.cpp storage path for SDL3 on Android")
           PYEOF
 
+      - name: Patch slot_store.cpp for Android zlib uncompress compatibility
+        run: |
+          python3 - <<'PYEOF'
+          from pathlib import Path
+
+          p = Path("psxrecomp/external/shared-cores/recomp-persistence-core/src/slot_store.cpp")
+          text = p.read_text(encoding="utf-8")
+
+          helper = """#if defined(__ANDROID__)
+          #include <zlib.h>
+          static inline int mohu_uncompress2(Bytef *dest, uLongf *destLen, const Bytef *source, uLong *sourceLen) {
+              uLong src_len = sourceLen ? *sourceLen : 0;
+              int rc = uncompress(dest, destLen, source, src_len);
+              return rc;
+          }
+          #define uncompress2 mohu_uncompress2
+          #endif
+          """
+          if "uncompress2" in text and "mohu_uncompress2" not in text:
+              text = helper + "\n" + text
+              p.write_text(text, encoding="utf-8")
+              print("Patched slot_store.cpp for Android uncompress compatibility")
+          else:
+              print("slot_store.cpp already patched or uncompress2 not present")
+          PYEOF
+
       - name: Remove VR and desktop-only leftovers
         run: |
           rm -rf vr docs/vr
