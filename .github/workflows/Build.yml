@@ -353,24 +353,21 @@ jobs:
           p = Path("psxrecomp/runtime/src/gpu_gl_renderer.c")
           text = p.read_text(encoding="utf-8")
 
-          # Clean up any earlier broken top-of-file macro placement
-          broken_prefix = """#if defined(__ANDROID__)
-          #include <GLES3/gl3.h>
-          #ifndef glClearDepth
-          #define glClearDepth(d) glClearDepthf((float)(d))
-          #endif
-          #ifndef MOHU_GLES_GETTEXIMAGE_DEFINED
-          #define MOHU_GLES_GETTEXIMAGE_DEFINED 1
-          static void mohu_glGetTexImage_stub(unsigned int target, int level, unsigned int format, unsigned int type, void *pixels) {
-              (void)target; (void)level; (void)format; (void)type; (void)pixels;
-          }
-          #define glGetTexImage mohu_glGetTexImage_stub
-          #endif
-          #endif
-          """
-          text = text.replace(broken_prefix + "\n", "").replace(broken_prefix, "")
+          markers = [
+              "#if defined(__ANDROID__)\n#include <GLES3/gl3.h>\nstatic inline void mohu_glClearDepth_impl",
+              "\n#if defined(__ANDROID__)\n#include <GLES3/gl3.h>\nstatic inline void mohu_glClearDepth_impl",
+          ]
+          for m in markers:
+              idx = text.find(m)
+              while idx != -1:
+                  end_idx = text.find("#endif\n", idx)
+                  if end_idx != -1:
+                      text = text[:idx] + text[end_idx + len("#endif\n"):]
+                  else:
+                      break
+                  idx = text.find(m)
 
-          footer = """
+          shim_block = """
           #if defined(__ANDROID__)
           #include <GLES3/gl3.h>
           static inline void mohu_glClearDepth_impl(double d) {
@@ -385,12 +382,22 @@ jobs:
           #define glGetTexImage mohu_glGetTexImage_impl
           #endif
           """
-          if "mohu_glClearDepth_impl" not in text:
-              text = text + footer
-              p.write_text(text, encoding="utf-8")
-              print("Patched gpu_gl_renderer.c cleanly after GL headers")
+
+          if "#include <SDL3/SDL_opengl.h>" in text:
+              text = text.replace("#include <SDL3/SDL_opengl.h>", "#include <SDL3/SDL_opengl.h>" + shim_block, 1)
+          elif "#include <GLES3/gl3.h>" in text:
+              text = text.replace("#include <GLES3/gl3.h>", "#include <GLES3/gl3.h>" + shim_block, 1)
           else:
-              print("gpu_gl_renderer.c already cleanly patched")
+              lines = text.splitlines(keepends=True)
+              last_inc = 0
+              for i, line in enumerate(lines[:200]):
+                  if line.lstrip().startswith("#include"):
+                      last_inc = i
+              lines.insert(last_inc + 1, shim_block)
+              text = "".join(lines)
+
+          p.write_text(text, encoding="utf-8")
+          print("Patched gpu_gl_renderer.c cleanly after GL headers and before functions")
           PYEOF
 
       - name: Remove VR and desktop-only leftovers
