@@ -298,6 +298,27 @@ jobs:
               print("dma.c already patched or timespec_get not present")
           PYEOF
 
+      - name: Patch launcher_imgui.cpp for SDL3 Android storage path
+        run: |
+          python3 - <<'PYEOF'
+          from pathlib import Path
+
+          p = Path("recomp-ui/src/common/backends/imgui/launcher_imgui.cpp")
+          text = p.read_text(encoding="utf-8")
+
+          if "SDL_AndroidGetInternalStoragePath()" in text:
+              text = text.replace("SDL_AndroidGetInternalStoragePath()", "\"/storage/emulated/0/mohu\"")
+          if "SDL_AndroidGetInternalStoragePath" in text:
+              text = text.replace("SDL_AndroidGetInternalStoragePath", "SDL_GetPrefPath(\"mohu\", \"game\")")
+          if "SDL_AndroidGetExternalStoragePath" in text:
+              text = text.replace("SDL_AndroidGetExternalStoragePath", "SDL_GetPrefPath(\"mohu\", \"game\")")
+          if "SDL_AndroidGetExternalStorageState" in text:
+              text = text.replace("SDL_AndroidGetExternalStorageState", "SDL_GetPrefPath(\"mohu\", \"game\")")
+
+          p.write_text(text, encoding="utf-8")
+          print("Patched launcher_imgui.cpp storage path for SDL3 on Android")
+          PYEOF
+
       - name: Remove VR and desktop-only leftovers
         run: |
           rm -rf vr docs/vr
