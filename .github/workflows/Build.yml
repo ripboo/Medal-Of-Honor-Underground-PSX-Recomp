@@ -158,31 +158,34 @@ jobs:
           text = p.read_text(encoding="utf-8")
 
           if "makecontext" in text or "getcontext" in text or "swapcontext" in text:
-              compat_block = """#if defined(__ANDROID__) || !defined(__GLIBC__)
+              top_includes = """#include <string.h>
+          #if defined(__ANDROID__) || !defined(__GLIBC__)
           #include <setjmp.h>
           #include <signal.h>
           #include <stdint.h>
           #include <stdlib.h>
 
-          typedef struct {
+          typedef struct mohu_ctx_impl_s {
               sigjmp_buf jb;
               void (*entry)(void);
               uintptr_t arg0;
               uintptr_t arg1;
-              void *stack_sp;
-              size_t stack_size;
+              stack_t uc_stack;
+              struct mohu_ctx_impl_s *uc_link;
               int initialized;
-          } mohu_ucontext_t;
+          } mohu_ctx_impl_t;
 
-          #undef ucontext_t
-          #define ucontext_t mohu_ucontext_t
+          #ifndef MOHU_CTX_IMPL_DEFINED
+          #define MOHU_CTX_IMPL_DEFINED 1
+          typedef mohu_ctx_impl_t ucontext_t;
+          #endif
 
-          static __thread mohu_ucontext_t *mohu_boot_ctx = NULL;
+          static __thread mohu_ctx_impl_t *mohu_boot_ctx = NULL;
           static __thread sigjmp_buf *mohu_boot_return_jb = NULL;
 
           static void mohu_sigalt_trampoline(int sig) {
               (void)sig;
-              mohu_ucontext_t *ctx = mohu_boot_ctx;
+              mohu_ctx_impl_t *ctx = mohu_boot_ctx;
               sigjmp_buf *ret_jb = mohu_boot_return_jb;
               if (sigsetjmp(ctx->jb, 0) == 0) {
                   if (ret_jb) {
@@ -196,18 +199,13 @@ jobs:
               abort();
           }
 
-          static int mohu_getcontext(mohu_ucontext_t *ucp) {
+          static int mohu_getcontext(mohu_ctx_impl_t *ucp) {
               if (!ucp) return -1;
-              ucp->entry = NULL;
-              ucp->arg0 = 0;
-              ucp->arg1 = 0;
-              ucp->stack_sp = NULL;
-              ucp->stack_size = 0;
-              ucp->initialized = 0;
+              memset(ucp, 0, sizeof(*ucp));
               return sigsetjmp(ucp->jb, 0);
           }
 
-          static void mohu_makecontext(mohu_ucontext_t *ucp, void (*func)(void), int argc, ...) {
+          static void mohu_makecontext(mohu_ctx_impl_t *ucp, void (*func)(void), int argc, ...) {
               if (!ucp || !func) return;
               ucp->entry = func;
               ucp->arg0 = 0;
@@ -222,8 +220,10 @@ jobs:
 
               stack_t ss, old_ss;
               memset(&ss, 0, sizeof(ss));
-              size_t alt_sz = (ucp->stack_size >= (size_t)SIGSTKSZ) ? ucp->stack_size : (size_t)SIGSTKSZ;
-              void *alt_mem = ucp->stack_sp ? ucp->stack_sp : malloc(alt_sz);
+              size_t alt_sz = (ucp->uc_stack.ss_size >= (size_t)SIGSTKSZ)
+                  ? ucp->uc_stack.ss_size
+                  : (size_t)SIGSTKSZ;
+              void *alt_mem = ucp->uc_stack.ss_sp ? ucp->uc_stack.ss_sp : malloc(alt_sz);
               if (!alt_mem) return;
               ss.ss_sp = alt_mem;
               ss.ss_size = alt_sz;
@@ -248,13 +248,13 @@ jobs:
 
               sigaction(SIGUSR2, &old_sa, NULL);
               sigaltstack(&old_ss, NULL);
-              if (!ucp->stack_sp && alt_mem) {
+              if (!ucp->uc_stack.ss_sp && alt_mem) {
                   free(alt_mem);
               }
               ucp->initialized = 1;
           }
 
-          static int mohu_swapcontext(mohu_ucontext_t *oucp, mohu_ucontext_t *ucp) {
+          static int mohu_swapcontext(mohu_ctx_impl_t *oucp, mohu_ctx_impl_t *ucp) {
               if (!oucp || !ucp) return -1;
               if (sigsetjmp(oucp->jb, 0) == 0) {
                   siglongjmp(ucp->jb, 1);
@@ -269,10 +269,8 @@ jobs:
           #include <ucontext.h>
           #endif
           """
-              if "#include <ucontext.h>" in text:
-                  text = text.replace("#include <ucontext.h>", compat_block, 1)
-              else:
-                  text = compat_block + "\n" + text
+              text = text.replace("#include <ucontext.h>", "")
+              text = top_includes + "\n" + text
               p.write_text(text, encoding="utf-8")
               print("Patched psx_fiber.c for Android without ucontext.h")
           else:
