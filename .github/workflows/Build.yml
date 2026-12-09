@@ -698,8 +698,8 @@ jobs:
 
                   GradientDrawable bg = new GradientDrawable();
                   bg.setShape(GradientDrawable.OVAL);
-                  bg.setColor(Color.argb(115, 30, 30, 30));
-                  bg.setStroke(Math.max(2, Math.round(1.5f * density)), Color.argb(190, 220, 220, 220));
+                  bg.setColor(Color.argb(145, 35, 35, 35));
+                  bg.setStroke(Math.max(2, Math.round(1.5f * density)), Color.argb(220, 235, 235, 235));
                   btn.setBackground(bg);
 
                   btn.setOnTouchListener(new View.OnTouchListener() {
@@ -726,8 +726,19 @@ jobs:
                   return btn;
               }
 
+              private void bringControlsToFront() {
+                  if (touchOverlay != null) {
+                      touchOverlay.setVisibility(View.VISIBLE);
+                      touchOverlay.bringToFront();
+                      touchOverlay.invalidate();
+                  }
+              }
+
               private void setupTouchControls() {
-                  if (touchOverlay != null) return;
+                  if (touchOverlay != null) {
+                      bringControlsToFront();
+                      return;
+                  }
                   float density = getResources().getDisplayMetrics().density;
                   int padMargin = Math.round(18 * density);
 
@@ -736,7 +747,6 @@ jobs:
                           ViewGroup.LayoutParams.MATCH_PARENT,
                           ViewGroup.LayoutParams.MATCH_PARENT));
 
-                  // Left D-Pad (Up / Down / Left / Right)
                   LinearLayout dpadContainer = new LinearLayout(this);
                   dpadContainer.setOrientation(LinearLayout.VERTICAL);
                   dpadContainer.setGravity(Gravity.CENTER);
@@ -764,7 +774,6 @@ jobs:
                   dpadContainer.addView(midRow);
                   dpadContainer.addView(botRow);
 
-                  // Right Action Buttons (Fire/X, Action/Circle, Jump/Triangle, Reload/Square)
                   LinearLayout actionsContainer = new LinearLayout(this);
                   actionsContainer.setOrientation(LinearLayout.VERTICAL);
                   actionsContainer.setGravity(Gravity.CENTER);
@@ -788,7 +797,6 @@ jobs:
                   actionsContainer.addView(row1);
                   actionsContainer.addView(row2);
 
-                  // Top bar (Start, Select, Hide/Show HUD)
                   LinearLayout topBar = new LinearLayout(this);
                   topBar.setOrientation(LinearLayout.HORIZONTAL);
                   topBar.setGravity(Gravity.CENTER);
@@ -808,7 +816,7 @@ jobs:
                   toggleBtn.setTextSize(10f);
                   GradientDrawable tBg = new GradientDrawable();
                   tBg.setShape(GradientDrawable.OVAL);
-                  tBg.setColor(Color.argb(120, 70, 70, 70));
+                  tBg.setColor(Color.argb(145, 70, 70, 70));
                   toggleBtn.setBackground(tBg);
                   int tPx = Math.round(42 * density);
                   LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(tPx, tPx);
@@ -833,6 +841,8 @@ jobs:
                   addContentView(touchOverlay, new FrameLayout.LayoutParams(
                           ViewGroup.LayoutParams.MATCH_PARENT,
                           ViewGroup.LayoutParams.MATCH_PARENT));
+                  bringControlsToFront();
+                  appendExternalLog("JAVA_UI", "setupTouchControls attached and brought to front");
               }
 
               @Override
@@ -857,16 +867,19 @@ jobs:
                   if (hasStoragePermission()) {
                       seedConfig();
                   }
+                  bringControlsToFront();
               }
 
               @Override
               public void onWindowFocusChanged(boolean hasFocus) {
                   super.onWindowFocusChanged(hasFocus);
-                  if (hasFocus)
+                  if (hasFocus) {
                       getWindow().getDecorView().setSystemUiVisibility(
                           View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
                           | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
                           | View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+                      bringControlsToFront();
+                  }
               }
           }
           EOF
@@ -889,6 +902,8 @@ jobs:
           #endif
 
           #define MOHU_LOG_PATH GAME_DIR "/last_log.txt"
+
+          extern int main(int argc, char **argv);
 
           static void mohu_write_line(const char *level, const char *msg)
           {
@@ -947,6 +962,19 @@ jobs:
               ANativeActivity *activity = (ANativeActivity *)arg;
               (void)activity;
               mohu_write_line("NATIVE_RUN", "ANativeActivity worker thread started");
+              mohu_write_line("NATIVE_ENGINE", "Calling engine entry main(argc, argv)...");
+
+              char arg0[] = "mohu-runtime";
+              char arg1[] = "--game-dir";
+              char arg2[] = GAME_DIR;
+              char *argv[] = { arg0, arg1, arg2, NULL };
+              int argc = 3;
+
+              int rc = main(argc, argv);
+
+              char rc_buf[128];
+              snprintf(rc_buf, sizeof(rc_buf), "Engine entry main() returned code: %d", rc);
+              mohu_write_line("NATIVE_ENGINE", rc_buf);
               return NULL;
           }
 
