@@ -885,6 +885,9 @@ jobs:
           EOF
 
           cat > "$P/app/src/main/cpp/android_entry.c" <<'EOF'
+          #define _GNU_SOURCE
+          #include <dlfcn.h>
+
           #include <errno.h>
           #include <pthread.h>
           #include <signal.h>
@@ -1025,8 +1028,24 @@ jobs:
                                       MOHU_LOG_PATH, strerror(errno));
               } else {
                   setvbuf(stderr, NULL, _IONBF, 0);
+                  dup2(fileno(stderr), 1);
+                  setvbuf(stdout, NULL, _IONBF, 0);
               }
               mohu_write_line("NATIVE_INIT", "MOHU android init complete, cwd=" GAME_DIR);
+          }
+
+          extern void __real_exit(int) __attribute__((noreturn));
+          __attribute__((visibility("default")))
+          void __wrap_exit(int code)
+          {
+              Dl_info di; memset(&di, 0, sizeof(di));
+              void *ra = __builtin_return_address(0);
+              dladdr(ra, &di);
+              char b[320];
+              snprintf(b, sizeof(b), "exit(%d) from %s in %s ra=%p base=%p", code,
+                       di.dli_sname ? di.dli_sname : "?", di.dli_fname ? di.dli_fname : "?", ra, di.dli_fbase);
+              mohu_write_line("NATIVE_EXIT", b);
+              __real_exit(code);
           }
           EOF
 
@@ -1092,16 +1111,10 @@ jobs:
             list(APPEND _mohu_link_targets Medal_of_Honor_Underground_Recompiled)
           endif()
 
-          if(NOT TARGET main)
-            add_library(main SHARED ${CMAKE_CURRENT_SOURCE_DIR}/android_entry.c)
-            target_compile_definitions(main PRIVATE GAME_DIR="${GAME_DIR}")
-            set_target_properties(main PROPERTIES C_VISIBILITY_PRESET default CXX_VISIBILITY_PRESET default)
-            if(_mohu_link_targets)
-              target_link_libraries(main PRIVATE ${_mohu_link_targets} GLESv3 EGL android log m dl)
-            else()
-              target_link_libraries(main PRIVATE GLESv3 EGL android log m dl)
-            endif()
+          if(NOT TARGET psx-runtime)
+            message(FATAL_ERROR "psx-runtime target missing")
           endif()
+          target_link_options(psx-runtime PRIVATE -Wl,--wrap=exit)
           EOF
           find "$P" -type f | sort
 
