@@ -513,9 +513,13 @@ jobs:
 
           cat > "$P/app/src/main/AndroidManifest.xml" <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:tools="http://schemas.android.com/tools">
               <uses-feature android:glEsVersion="0x00030000" android:required="true" />
-              <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+              <uses-feature android:name="android.hardware.touchscreen" android:required="true" />
+              <uses-permission android:name="android.permission.INTERNET" tools:node="remove" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" tools:node="remove" />
+              <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" tools:node="remove" />
               <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
               <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
               <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
@@ -524,6 +528,8 @@ jobs:
                   android:icon="@mipmap/ic_launcher"
                   android:roundIcon="@mipmap/ic_launcher"
                   android:allowBackup="false"
+                  android:usesCleartextTraffic="false"
+                  android:networkSecurityConfig="@null"
                   android:requestLegacyExternalStorage="true"
                   android:hardwareAccelerated="true">
                   <activity
@@ -545,21 +551,36 @@ jobs:
           cat > "$P/app/src/main/java/com/mohu/game/MainActivity.java" <<'EOF'
           package com.mohu.game;
 
+          import android.app.Instrumentation;
           import android.app.NativeActivity;
           import android.content.Intent;
+          import android.graphics.Color;
+          import android.graphics.drawable.GradientDrawable;
           import android.net.Uri;
           import android.os.Build;
           import android.os.Bundle;
           import android.os.Environment;
           import android.provider.Settings;
+          import android.view.Gravity;
+          import android.view.KeyEvent;
+          import android.view.MotionEvent;
           import android.view.View;
+          import android.view.ViewGroup;
           import android.view.WindowManager;
+          import android.widget.Button;
+          import android.widget.FrameLayout;
+          import android.widget.LinearLayout;
           import java.io.File;
           import java.io.FileOutputStream;
           import java.io.InputStream;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
 
           public class MainActivity extends NativeActivity {
               private static final String GAME_DIR = "/storage/emulated/0/mohu";
+              private final ExecutorService keySender = Executors.newSingleThreadExecutor();
+              private FrameLayout touchOverlay;
+              private boolean controlsVisible = true;
 
               private boolean hasStoragePermission() {
                   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
@@ -600,6 +621,169 @@ jobs:
                   }
               }
 
+              private void sendKey(final int keyCode, final boolean down) {
+                  keySender.execute(new Runnable() {
+                      @Override
+                      public void run() {
+                          try {
+                              Instrumentation inst = new Instrumentation();
+                              inst.sendKeySync(new KeyEvent(
+                                      down ? KeyEvent.ACTION_DOWN : KeyEvent.ACTION_UP,
+                                      keyCode));
+                          } catch (Throwable ignored) { }
+                      }
+                  });
+              }
+
+              private Button makeTouchButton(String label, final int keyCode, int sizeDp) {
+                  float density = getResources().getDisplayMetrics().density;
+                  int px = Math.round(sizeDp * density);
+                  Button btn = new Button(this);
+                  btn.setText(label);
+                  btn.setTextColor(Color.WHITE);
+                  btn.setTextSize(12f);
+                  btn.setAllCaps(false);
+                  btn.setPadding(0, 0, 0, 0);
+
+                  GradientDrawable bg = new GradientDrawable();
+                  bg.setShape(GradientDrawable.OVAL);
+                  bg.setColor(Color.argb(115, 30, 30, 30));
+                  bg.setStroke(Math.max(2, Math.round(1.5f * density)), Color.argb(190, 220, 220, 220));
+                  btn.setBackground(bg);
+
+                  btn.setOnTouchListener(new View.OnTouchListener() {
+                      @Override
+                      public boolean onTouch(View v, MotionEvent event) {
+                          int action = event.getActionMasked();
+                          if (action == MotionEvent.ACTION_DOWN) {
+                              v.setAlpha(0.65f);
+                              sendKey(keyCode, true);
+                              return true;
+                          } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                              v.setAlpha(1.0f);
+                              sendKey(keyCode, false);
+                              return true;
+                          }
+                          return false;
+                      }
+                  });
+
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(px, px);
+                  int margin = Math.round(6 * density);
+                  lp.setMargins(margin, margin, margin, margin);
+                  btn.setLayoutParams(lp);
+                  return btn;
+              }
+
+              private void setupTouchControls() {
+                  if (touchOverlay != null) return;
+                  float density = getResources().getDisplayMetrics().density;
+                  int padMargin = Math.round(18 * density);
+
+                  touchOverlay = new FrameLayout(this);
+                  touchOverlay.setLayoutParams(new FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.MATCH_PARENT));
+
+                  // Left D-Pad (Up / Down / Left / Right)
+                  LinearLayout dpadContainer = new LinearLayout(this);
+                  dpadContainer.setOrientation(LinearLayout.VERTICAL);
+                  dpadContainer.setGravity(Gravity.CENTER);
+                  FrameLayout.LayoutParams dpadLp = new FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.WRAP_CONTENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT,
+                          Gravity.BOTTOM | Gravity.START);
+                  dpadLp.setMargins(padMargin, padMargin, padMargin, padMargin);
+                  dpadContainer.setLayoutParams(dpadLp);
+
+                  LinearLayout topRow = new LinearLayout(this);
+                  topRow.setGravity(Gravity.CENTER);
+                  topRow.addView(makeTouchButton("▲", KeyEvent.KEYCODE_DPAD_UP, 52));
+
+                  LinearLayout midRow = new LinearLayout(this);
+                  midRow.setGravity(Gravity.CENTER);
+                  midRow.addView(makeTouchButton("◀", KeyEvent.KEYCODE_DPAD_LEFT, 52));
+                  midRow.addView(makeTouchButton("▶", KeyEvent.KEYCODE_DPAD_RIGHT, 52));
+
+                  LinearLayout botRow = new LinearLayout(this);
+                  botRow.setGravity(Gravity.CENTER);
+                  botRow.addView(makeTouchButton("▼", KeyEvent.KEYCODE_DPAD_DOWN, 52));
+
+                  dpadContainer.addView(topRow);
+                  dpadContainer.addView(midRow);
+                  dpadContainer.addView(botRow);
+
+                  // Right Action Buttons (Fire/X, Action/Circle, Jump/Triangle, Reload/Square)
+                  LinearLayout actionsContainer = new LinearLayout(this);
+                  actionsContainer.setOrientation(LinearLayout.VERTICAL);
+                  actionsContainer.setGravity(Gravity.CENTER);
+                  FrameLayout.LayoutParams actLp = new FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.WRAP_CONTENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT,
+                          Gravity.BOTTOM | Gravity.END);
+                  actLp.setMargins(padMargin, padMargin, padMargin, padMargin);
+                  actionsContainer.setLayoutParams(actLp);
+
+                  LinearLayout row1 = new LinearLayout(this);
+                  row1.setGravity(Gravity.CENTER);
+                  row1.addView(makeTouchButton("△", KeyEvent.KEYCODE_BUTTON_Y, 54));
+                  row1.addView(makeTouchButton("○", KeyEvent.KEYCODE_BUTTON_B, 54));
+
+                  LinearLayout row2 = new LinearLayout(this);
+                  row2.setGravity(Gravity.CENTER);
+                  row2.addView(makeTouchButton("□", KeyEvent.KEYCODE_BUTTON_X, 54));
+                  row2.addView(makeTouchButton("✕", KeyEvent.KEYCODE_BUTTON_A, 54));
+
+                  actionsContainer.addView(row1);
+                  actionsContainer.addView(row2);
+
+                  // Top bar (Start, Select, Hide/Show HUD)
+                  LinearLayout topBar = new LinearLayout(this);
+                  topBar.setOrientation(LinearLayout.HORIZONTAL);
+                  topBar.setGravity(Gravity.CENTER);
+                  FrameLayout.LayoutParams topLp = new FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.WRAP_CONTENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT,
+                          Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+                  topLp.setMargins(0, Math.round(10 * density), 0, 0);
+                  topBar.setLayoutParams(topLp);
+
+                  topBar.addView(makeTouchButton("SEL", KeyEvent.KEYCODE_BUTTON_SELECT, 42));
+                  topBar.addView(makeTouchButton("STRT", KeyEvent.KEYCODE_BUTTON_START, 42));
+
+                  Button toggleBtn = new Button(this);
+                  toggleBtn.setText("HUD");
+                  toggleBtn.setTextColor(Color.WHITE);
+                  toggleBtn.setTextSize(10f);
+                  GradientDrawable tBg = new GradientDrawable();
+                  tBg.setShape(GradientDrawable.OVAL);
+                  tBg.setColor(Color.argb(120, 70, 70, 70));
+                  toggleBtn.setBackground(tBg);
+                  int tPx = Math.round(42 * density);
+                  LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(tPx, tPx);
+                  int tMar = Math.round(6 * density);
+                  tLp.setMargins(tMar, tMar, tMar, tMar);
+                  toggleBtn.setLayoutParams(tLp);
+                  toggleBtn.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          controlsVisible = !controlsVisible;
+                          int vis = controlsVisible ? View.VISIBLE : View.INVISIBLE;
+                          dpadContainer.setVisibility(vis);
+                          actionsContainer.setVisibility(vis);
+                      }
+                  });
+                  topBar.addView(toggleBtn);
+
+                  touchOverlay.addView(dpadContainer);
+                  touchOverlay.addView(actionsContainer);
+                  touchOverlay.addView(topBar);
+
+                  addContentView(touchOverlay, new FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.MATCH_PARENT));
+              }
+
               @Override
               protected void onCreate(Bundle b) {
                   getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -609,6 +793,7 @@ jobs:
                   if (hasStoragePermission()) seedConfig();
                   else requestStorage();
                   super.onCreate(b);
+                  setupTouchControls();
               }
 
               @Override
@@ -619,6 +804,12 @@ jobs:
                           View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
                           | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
                           | View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+              }
+
+              @Override
+              protected void onDestroy() {
+                  keySender.shutdownNow();
+                  super.onDestroy();
               }
           }
           EOF
@@ -691,7 +882,7 @@ jobs:
             endif()
           endfunction()
 
-          add_compile_definitions(__ANDROID__ PSX_ANDROID=1 MOHU_NO_VR=1)
+          add_compile_definitions(__ANDROID__ PSX_ANDROID=1 MOHU_NO_VR=1 MOHU_OFFLINE_ONLY=1)
 
           add_subdirectory(${ROOT} game-build)
 
