@@ -30,7 +30,7 @@ jobs:
 
       - name: Install CMake 3.24+ and host build tools
         run: |
-          sudo apt-get update && sudo apt-get install -y ninja-build g++
+          sudo apt-get update && sudo apt-get install -y ninja-build g++ pkg-config
           SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}"
           mkdir -p "$SDK_ROOT/cmake"
           FOUND_VER=""
@@ -126,20 +126,6 @@ jobs:
           test -f psxrecomp/runtime/runtime.cmake
           test -f generated/SLUS_012.70_dispatch.c
 
-      - name: Inspect framework diagnostics
-        run: |
-          echo "== SDL / GL / executable handling in runtime.cmake =="
-          grep -nE "find_package|FetchContent|SDL|OpenGL|GLES|glad|add_executable|WIN32_EXECUTABLE|PSX_SDL3|ANDROID" psxrecomp/runtime/runtime.cmake | head -120 || true
-          echo "== psxrecomp top level =="
-          ls psxrecomp psxrecomp/runtime psxrecomp/lib 2>/dev/null | head -80
-
-      - name: Fetch SDL2
-        run: |
-          mkdir -p "$DEPS_DIR"
-          cd "$DEPS_DIR"
-          curl -fsSL https://github.com/libsdl-org/SDL/releases/download/release-2.30.9/SDL2-2.30.9.tar.gz | tar xz
-          mv SDL2-2.30.9 SDL2
-
       - name: Prepare keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -160,8 +146,7 @@ jobs:
       - name: Generate the Gradle project
         run: |
           P="$WORK/proj"
-          mkdir -p "$P/app/src/main/cpp" "$P/app/src/main/assets" "$P/app/src/main/java/com/mohu/game" "$P/app/src/main/java/org/libsdl/app" "$P/app/src/main/res"
-          cp "$DEPS_DIR"/SDL2/android-project/app/src/main/java/org/libsdl/app/*.java "$P/app/src/main/java/org/libsdl/app/"
+          mkdir -p "$P/app/src/main/cpp" "$P/app/src/main/assets" "$P/app/src/main/java/com/mohu/game" "$P/app/src/main/res"
           cp "$ROOT/game.toml" "$P/app/src/main/assets/"
           [ -f "$ROOT/game_options.toml" ] && cp "$ROOT/game_options.toml" "$P/app/src/main/assets/" || true
 
@@ -277,6 +262,7 @@ jobs:
           cat > "$P/app/src/main/java/com/mohu/game/MainActivity.java" <<'EOF'
           package com.mohu.game;
 
+          import android.app.NativeActivity;
           import android.content.Intent;
           import android.net.Uri;
           import android.os.Build;
@@ -288,9 +274,8 @@ jobs:
           import java.io.File;
           import java.io.FileOutputStream;
           import java.io.InputStream;
-          import org.libsdl.app.SDLActivity;
 
-          public class MainActivity extends SDLActivity {
+          public class MainActivity extends NativeActivity {
               private static final String GAME_DIR = "/storage/emulated/0/mohu";
 
               private boolean hasStoragePermission() {
@@ -392,22 +377,8 @@ jobs:
             set(CMAKE_BUILD_TYPE Release)
           endif()
 
-          set(SDL_SHARED ON  CACHE BOOL "" FORCE)
-          set(SDL_STATIC OFF CACHE BOOL "" FORCE)
-          set(SDL_TEST   OFF CACHE BOOL "" FORCE)
-          add_subdirectory(${DEPS_DIR}/SDL2 SDL2-build)
-          include_directories(${DEPS_DIR}/SDL2/include)
-
-          if(TARGET SDL2)
-            get_target_property(_sdl_iface_ver SDL2 INTERFACE_SDL_VERSION)
-            if(_sdl_iface_ver)
-              set(SDL_VERSION "${_sdl_iface_ver}" CACHE STRING "" FORCE)
-            endif()
-          endif()
-
           set(PSXRECOMP_ROOT "${ROOT}/psxrecomp" CACHE PATH "" FORCE)
           set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
-          set(PSX_SDL3 OFF CACHE BOOL "" FORCE)
           set(PSX_DEBUG_TOOLS OFF CACHE BOOL "" FORCE)
           set(PSXRECOMP_REQUIRE_GAME_C ON CACHE BOOL "" FORCE)
           set(MOHU_VR_DIAGNOSTICS OFF CACHE BOOL "" FORCE)
@@ -416,13 +387,7 @@ jobs:
           set(MOHU_MKB_RESEARCH OFF CACHE BOOL "" FORCE)
 
           macro(find_package _pkg)
-            if("${_pkg}" STREQUAL "SDL2")
-              set(SDL2_FOUND TRUE)
-              set(SDL2_LIBRARY SDL2)
-              set(SDL2_LIBRARIES SDL2)
-              set(SDL2_INCLUDE_DIR ${DEPS_DIR}/SDL2/include)
-              set(SDL2_INCLUDE_DIRS ${DEPS_DIR}/SDL2/include)
-            elseif("${_pkg}" STREQUAL "OpenGL")
+            if("${_pkg}" STREQUAL "OpenGL")
               set(OpenGL_FOUND TRUE)
               set(OPENGL_FOUND TRUE)
               set(OPENGL_LIBRARIES GLESv3 EGL)
@@ -443,7 +408,6 @@ jobs:
             endif()
           endfunction()
 
-          add_compile_options(-include SDL_main.h)
           add_compile_definitions(__ANDROID__ PSX_ANDROID=1 MOHU_NO_VR=1)
 
           add_subdirectory(${ROOT} game-build)
@@ -451,17 +415,11 @@ jobs:
           if(NOT TARGET psx-runtime)
             message(FATAL_ERROR "psx-runtime target was not created")
           endif()
-          if(TARGET SDL2)
-            get_target_property(_sdl_iface_ver SDL2 INTERFACE_SDL_VERSION)
-            if(_sdl_iface_ver)
-              set_property(TARGET psx-runtime PROPERTY SDL_VERSION "${_sdl_iface_ver}")
-            endif()
-          endif()
           target_sources(psx-runtime PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/android_entry.c)
           target_compile_definitions(psx-runtime PRIVATE GAME_DIR="${GAME_DIR}")
-          target_link_libraries(psx-runtime PRIVATE SDL2 GLESv3 EGL android log m dl)
+          target_link_libraries(psx-runtime PRIVATE GLESv3 EGL android log m dl)
           EOF
-          find "$P" -type f | grep -v "/org/libsdl/" | sort
+          find "$P" -type f | sort
 
       - name: Build the APK
         shell: bash
