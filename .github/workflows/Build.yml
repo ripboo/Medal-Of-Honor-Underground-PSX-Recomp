@@ -175,10 +175,7 @@ jobs:
               int initialized;
           } mohu_ctx_impl_t;
 
-          #ifndef MOHU_CTX_IMPL_DEFINED
-          #define MOHU_CTX_IMPL_DEFINED 1
-          typedef mohu_ctx_impl_t ucontext_t;
-          #endif
+          #define ucontext_t mohu_ctx_impl_t
 
           static __thread mohu_ctx_impl_t *mohu_boot_ctx = NULL;
           static __thread sigjmp_buf *mohu_boot_return_jb = NULL;
