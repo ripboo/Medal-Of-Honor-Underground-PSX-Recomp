@@ -117,6 +117,38 @@ jobs:
           print("Patched GenerateOpenBios.cmake to build emitter for host")
           PYEOF
 
+      - name: Patch host_session_nonce.c for Android API < 28
+        run: |
+          python3 - <<'PYEOF'
+          from pathlib import Path
+
+          p = Path("psxrecomp/runtime/src/host_session_nonce.c")
+          text = p.read_text(encoding="utf-8")
+
+          if "getrandom" in text:
+              helper = """#if defined(__ANDROID__) && (!defined(__ANDROID_API__) || __ANDROID_API__ < 28)
+          #include <stdlib.h>
+          #include <fcntl.h>
+          #include <unistd.h>
+          static ssize_t mohu_fill_random(void *buf, size_t len) {
+              arc4random_buf(buf, len);
+              return (ssize_t)len;
+          }
+          #define getrandom(buf, len, flags) mohu_fill_random((buf), (len))
+          #else
+          #include <sys/random.h>
+          #endif
+          """
+              if "#include <sys/random.h>" in text:
+                  text = text.replace("#include <sys/random.h>", helper, 1)
+              else:
+                  text = helper + "\n" + text
+              p.write_text(text, encoding="utf-8")
+              print("Patched host_session_nonce.c for Android getrandom compatibility")
+          else:
+              print("No getrandom call found in host_session_nonce.c")
+          PYEOF
+
       - name: Remove VR and desktop-only leftovers
         run: |
           rm -rf vr docs/vr
