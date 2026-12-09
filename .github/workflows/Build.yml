@@ -274,6 +274,30 @@ jobs:
               print("No ucontext functions found in psx_fiber.c")
           PYEOF
 
+      - name: Patch dma.c for Android timespec_get compatibility
+        run: |
+          python3 - <<'PYEOF'
+          from pathlib import Path
+
+          p = Path("psxrecomp/runtime/src/dma.c")
+          text = p.read_text(encoding="utf-8")
+
+          helper = """#if defined(__ANDROID__) && (!defined(__ANDROID_API__) || __ANDROID_API__ < 29)
+          #include <time.h>
+          #ifndef TIME_UTC
+          #define TIME_UTC 1
+          #endif
+          #define timespec_get(ts, base) clock_gettime(CLOCK_REALTIME, (ts))
+          #endif
+          """
+          if "timespec_get" in text and "clock_gettime(CLOCK_REALTIME" not in text:
+              text = helper + "\n" + text
+              p.write_text(text, encoding="utf-8")
+              print("Patched dma.c for Android timespec_get compatibility")
+          else:
+              print("dma.c already patched or timespec_get not present")
+          PYEOF
+
       - name: Remove VR and desktop-only leftovers
         run: |
           rm -rf vr docs/vr
