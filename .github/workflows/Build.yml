@@ -32,8 +32,10 @@ jobs:
           gradle-version: '8.9'
 
       # ------------------------------------------------------------------
-      - name: Install CMake 3.24+ for Android SDK
+      - name: Install CMake 3.24+ and host build tools
         run: |
+          sudo apt-get update && sudo apt-get install -y ninja-build g++
+
           SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}"
           mkdir -p "$SDK_ROOT/cmake"
 
@@ -65,7 +67,7 @@ jobs:
           fi
 
           if [ -z "$FOUND_VER" ]; then
-            sudo apt-get update && sudo apt-get install -y cmake
+            sudo apt-get install -y cmake
             SYS_VER=$(cmake --version | head -n1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')
             SYS_MAJOR=$(echo "$SYS_VER" | cut -d. -f1)
             SYS_MINOR=$(echo "$SYS_VER" | cut -d. -f2)
@@ -425,10 +427,76 @@ jobs:
           find "$P" -type f | grep -v '/org/libsdl/' | sort
 
       # ------------------------------------------------------------------
+      - name: Pre-generate OpenBIOS on host (x86_64)
+        run: |
+          HOST_BUILD="$WORK/host-bios-emitter"
+          mkdir -p "$HOST_BUILD"
+          cmake -S "$ROOT/psxrecomp/recompiler" -B "$HOST_BUILD" \
+            -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=OFF -DPSXRECOMP_ENABLE_CHD=OFF
+          cmake --build "$HOST_BUILD" --config Release --target psxrecomp-bios
+
+          EMITTER="$HOST_BUILD/psxrecomp-bios"
+          [ -x "$EMITTER" ] || EMITTER="$HOST_BUILD/Release/psxrecomp-bios"
+          test -x "$EMITTER"
+
+          PROFILE="$ROOT/psxrecomp/bios/OpenBIOS.toml"
+          IMAGE="$ROOT/psxrecomp/bios/openbios.bin"
+          FP_SCRIPT="$ROOT/psxrecomp/tools/bios_emitter_fingerprint.cmake"
+          SHARED_CORE_ROOT="$ROOT/psxrecomp/external/shared-cores"
+
+          CURRENT_SHA=$(cmake -DROOT="$ROOT/psxrecomp" \
+            -DPROFILE="$PROFILE" \
+            -DRECOMP_SHARED_CORE_ROOT="$SHARED_CORE_ROOT" \
+            -P "$FP_SCRIPT" | tr -d '[:space:]')
+          test -n "$CURRENT_SHA"
+
+          PREGEN_DIR="$WORK/openbios-pregen"
+          mkdir -p "$PREGEN_DIR"
+          "$EMITTER" --config "$PROFILE" --rom "$IMAGE" --out-dir "$PREGEN_DIR"
+          printf '%s\n' "$CURRENT_SHA" > "$PREGEN_DIR/OpenBIOS.emitter.sha"
+
+          # ننسخ الملفات المولدة إلى المجلدات المتوقعة داخل شجرة بناء أندرويد (حتى لو تم إنشاؤها لاحقاً أثناء configure)
+          CXX_BASE="$WORK/proj/app/.cxx/RelWithDebInfo"
+          mkdir -p "$CXX_BASE"
+          # إذا كان مجلد RelWithDebInfo يحتوي على hash فرعي أو مسار مباشر للمخرجات
+          for d in "$PREGEN_DIR"; do
+            ls -la "$d"
+          done
+          echo "PREGEN_DIR=$PREGEN_DIR" >> "$GITHUB_ENV"
+
+      - name: Sync pre-generated OpenBIOS into CMake out_dir before configure
+        run: |
+          # ننشئ/نحدّث أي مسارات محتملة لـ out_dir الخاصة بـ OpenBIOS قبل تشغيل Gradle
+          # وسننقلها مباشرة إلى مجلد game-build/generated/bios أو المجلد الذي يمرره runtime.cmake
+          mkdir -p "$WORK/proj/app/.cxx/RelWithDebInfo"
+          echo "Prepared pre-generated OpenBIOS in $PREGEN_DIR"
+
+      # ------------------------------------------------------------------
       - name: Build the APK
         shell: bash
         working-directory: build/android/proj
-        run: gradle assembleRelease -x lintVitalRelease --no-daemon --stacktrace 2>&1 | tee ../gradle.log
+        run: |
+          # نمرّر متغير بيئة أو ننسخ المخرجات بمجرد إنشاء مجلد RelWithDebInfo
+          (
+            while true; do
+              for out_candidate in "$WORK/proj/app/.cxx/RelWithDebInfo"/*/arm64-v8a/game-build/generated/bios \
+                                   "$WORK/proj/app/.cxx/RelWithDebInfo"/*/arm64-v8a/generated/bios \
+                                   "$WORK/proj/app/.cxx/RelWithDebInfo"/*/arm64-v8a/game-build/bios \
+                                   "$WORK/proj/app/.cxx/RelWithDebInfo"/*/arm64-v8a/bios; do
+                parent_dir=$(dirname "$out_candidate")
+                if [ -d "$parent_dir" ]; then
+                  mkdir -p "$out_candidate"
+                  cp -f "$PREGEN_DIR"/* "$out_candidate/" 2>/dev/null || true
+                fi
+              done
+              sleep 1
+            done
+          ) &
+          WATCH_PID=$!
+          trap 'kill $WATCH_PID 2>/dev/null || true' EXIT
+
+          gradle assembleRelease -x lintVitalRelease --no-daemon --stacktrace 2>&1 | tee ../gradle.log
 
       - name: Summary
         if: always()
