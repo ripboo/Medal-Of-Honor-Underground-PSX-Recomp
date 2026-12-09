@@ -88,6 +88,47 @@ jobs:
           echo "Using Android CMake version: $FOUND_VER"
 
       # ------------------------------------------------------------------
+      - name: Patch GenerateOpenBios.cmake for host emitter build
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          p = Path("psxrecomp/cmake/GenerateOpenBios.cmake")
+          text = p.read_text(encoding="utf-8")
+
+          old_block = '''    set(_args -S "${PSXRECOMP_ROOT}/recompiler" -B "${_build}"
+        -G "${CMAKE_GENERATOR}" -DCMAKE_BUILD_TYPE=Release
+        -DBUILD_TESTING=OFF -DPSXRECOMP_ENABLE_CHD=OFF
+        "-DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}"
+        "-DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}")
+    if(CMAKE_MAKE_PROGRAM)
+        list(APPEND _args "-DCMAKE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}")
+    endif()
+    if(CMAKE_TOOLCHAIN_FILE)
+        list(APPEND _args "-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}")
+    endif()'''
+
+          new_block = '''    set(_host_c "/usr/bin/cc")
+    if(NOT EXISTS "${_host_c}")
+        set(_host_c "cc")
+    endif()
+    set(_host_cxx "/usr/bin/c++")
+    if(NOT EXISTS "${_host_cxx}")
+        set(_host_cxx "c++")
+    endif()
+    set(_args -S "${PSXRECOMP_ROOT}/recompiler" -B "${_build}"
+        -G "${CMAKE_GENERATOR}" -DCMAKE_BUILD_TYPE=Release
+        -DBUILD_TESTING=OFF -DPSXRECOMP_ENABLE_CHD=OFF
+        "-DCMAKE_C_COMPILER=${_host_c}"
+        "-DCMAKE_CXX_COMPILER=${_host_cxx}"
+        "-DCMAKE_TOOLCHAIN_FILE=")'''
+
+          assert old_block in text, "Expected block not found in GenerateOpenBios.cmake"
+          p.write_text(text.replace(old_block, new_block, 1), encoding="utf-8")
+          print("Patched GenerateOpenBios.cmake to build emitter for host")
+          PY
+
+      # ------------------------------------------------------------------
       - name: Remove VR (and desktop-only leftovers)
         run: |
           rm -rf vr docs/vr
@@ -427,76 +468,10 @@ jobs:
           find "$P" -type f | grep -v '/org/libsdl/' | sort
 
       # ------------------------------------------------------------------
-      - name: Pre-generate OpenBIOS on host (x86_64)
-        run: |
-          HOST_BUILD="$WORK/host-bios-emitter"
-          mkdir -p "$HOST_BUILD"
-          cmake -S "$ROOT/psxrecomp/recompiler" -B "$HOST_BUILD" \
-            -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DBUILD_TESTING=OFF -DPSXRECOMP_ENABLE_CHD=OFF
-          cmake --build "$HOST_BUILD" --config Release --target psxrecomp-bios
-
-          EMITTER="$HOST_BUILD/psxrecomp-bios"
-          [ -x "$EMITTER" ] || EMITTER="$HOST_BUILD/Release/psxrecomp-bios"
-          test -x "$EMITTER"
-
-          PROFILE="$ROOT/psxrecomp/bios/OpenBIOS.toml"
-          IMAGE="$ROOT/psxrecomp/bios/openbios.bin"
-          FP_SCRIPT="$ROOT/psxrecomp/tools/bios_emitter_fingerprint.cmake"
-          SHARED_CORE_ROOT="$ROOT/psxrecomp/external/shared-cores"
-
-          CURRENT_SHA=$(cmake -DROOT="$ROOT/psxrecomp" \
-            -DPROFILE="$PROFILE" \
-            -DRECOMP_SHARED_CORE_ROOT="$SHARED_CORE_ROOT" \
-            -P "$FP_SCRIPT" | tr -d '[:space:]')
-          test -n "$CURRENT_SHA"
-
-          PREGEN_DIR="$WORK/openbios-pregen"
-          mkdir -p "$PREGEN_DIR"
-          "$EMITTER" --config "$PROFILE" --rom "$IMAGE" --out-dir "$PREGEN_DIR"
-          printf '%s\n' "$CURRENT_SHA" > "$PREGEN_DIR/OpenBIOS.emitter.sha"
-
-          # ننسخ الملفات المولدة إلى المجلدات المتوقعة داخل شجرة بناء أندرويد (حتى لو تم إنشاؤها لاحقاً أثناء configure)
-          CXX_BASE="$WORK/proj/app/.cxx/RelWithDebInfo"
-          mkdir -p "$CXX_BASE"
-          # إذا كان مجلد RelWithDebInfo يحتوي على hash فرعي أو مسار مباشر للمخرجات
-          for d in "$PREGEN_DIR"; do
-            ls -la "$d"
-          done
-          echo "PREGEN_DIR=$PREGEN_DIR" >> "$GITHUB_ENV"
-
-      - name: Sync pre-generated OpenBIOS into CMake out_dir before configure
-        run: |
-          # ننشئ/نحدّث أي مسارات محتملة لـ out_dir الخاصة بـ OpenBIOS قبل تشغيل Gradle
-          # وسننقلها مباشرة إلى مجلد game-build/generated/bios أو المجلد الذي يمرره runtime.cmake
-          mkdir -p "$WORK/proj/app/.cxx/RelWithDebInfo"
-          echo "Prepared pre-generated OpenBIOS in $PREGEN_DIR"
-
-      # ------------------------------------------------------------------
       - name: Build the APK
         shell: bash
         working-directory: build/android/proj
-        run: |
-          # نمرّر متغير بيئة أو ننسخ المخرجات بمجرد إنشاء مجلد RelWithDebInfo
-          (
-            while true; do
-              for out_candidate in "$WORK/proj/app/.cxx/RelWithDebInfo"/*/arm64-v8a/game-build/generated/bios \
-                                   "$WORK/proj/app/.cxx/RelWithDebInfo"/*/arm64-v8a/generated/bios \
-                                   "$WORK/proj/app/.cxx/RelWithDebInfo"/*/arm64-v8a/game-build/bios \
-                                   "$WORK/proj/app/.cxx/RelWithDebInfo"/*/arm64-v8a/bios; do
-                parent_dir=$(dirname "$out_candidate")
-                if [ -d "$parent_dir" ]; then
-                  mkdir -p "$out_candidate"
-                  cp -f "$PREGEN_DIR"/* "$out_candidate/" 2>/dev/null || true
-                fi
-              done
-              sleep 1
-            done
-          ) &
-          WATCH_PID=$!
-          trap 'kill $WATCH_PID 2>/dev/null || true' EXIT
-
-          gradle assembleRelease -x lintVitalRelease --no-daemon --stacktrace 2>&1 | tee ../gradle.log
+        run: gradle assembleRelease -x lintVitalRelease --no-daemon --stacktrace 2>&1 | tee ../gradle.log
 
       - name: Summary
         if: always()
