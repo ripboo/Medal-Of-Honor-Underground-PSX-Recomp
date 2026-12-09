@@ -345,6 +345,36 @@ jobs:
               print("slot_store.cpp already patched or uncompress2 not present")
           PYEOF
 
+      - name: Patch gpu_gl_renderer.c for Android GLES compatibility
+        run: |
+          python3 - <<'PYEOF'
+          from pathlib import Path
+
+          p = Path("psxrecomp/runtime/src/gpu_gl_renderer.c")
+          text = p.read_text(encoding="utf-8")
+
+          helper = """#if defined(__ANDROID__)
+          #include <GLES3/gl3.h>
+          #ifndef glClearDepth
+          #define glClearDepth(d) glClearDepthf((float)(d))
+          #endif
+          #ifndef MOHU_GLES_GETTEXIMAGE_DEFINED
+          #define MOHU_GLES_GETTEXIMAGE_DEFINED 1
+          static void mohu_glGetTexImage_stub(unsigned int target, int level, unsigned int format, unsigned int type, void *pixels) {
+              (void)target; (void)level; (void)format; (void)type; (void)pixels;
+          }
+          #define glGetTexImage mohu_glGetTexImage_stub
+          #endif
+          #endif
+          """
+          if ("glClearDepth" in text or "glGetTexImage" in text) and "MOHU_GLES_GETTEXIMAGE_DEFINED" not in text:
+              text = helper + "\n" + text
+              p.write_text(text, encoding="utf-8")
+              print("Patched gpu_gl_renderer.c for Android GLES compatibility")
+          else:
+              print("gpu_gl_renderer.c already patched or symbols not present")
+          PYEOF
+
       - name: Remove VR and desktop-only leftovers
         run: |
           rm -rf vr docs/vr
