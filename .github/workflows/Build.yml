@@ -37,7 +37,6 @@ jobs:
           SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}"
           mkdir -p "$SDK_ROOT/cmake"
 
-          # ابحث عن أي نسخة CMake >= 3.24 موجودة مسبقاً في SDK
           FOUND_VER=""
           for d in "$SDK_ROOT/cmake"/*; do
             [ -d "$d" ] || continue
@@ -50,7 +49,6 @@ jobs:
             fi
           done
 
-          # إذا لم توجد نسخة >= 3.24 في SDK، ثبّت أحدث نسخة متاحة >= 3.24 عبر sdkmanager
           if [ -z "$FOUND_VER" ] && command -v sdkmanager >/dev/null 2>&1; then
             LATEST_PKG=$(sdkmanager --sdk_root="$SDK_ROOT" --list 2>/dev/null \
               | grep -oE 'cmake;[0-9]+\.[0-9]+\.[0-9]+' \
@@ -66,7 +64,6 @@ jobs:
             fi
           fi
 
-          # خطة احتياطية: تثبيت CMake من apt ووضعه في مسار CMake داخل SDK
           if [ -z "$FOUND_VER" ]; then
             sudo apt-get update && sudo apt-get install -y cmake
             SYS_VER=$(cmake --version | head -n1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')
@@ -87,7 +84,6 @@ jobs:
           fi
           echo "ANDROID_CMAKE_VERSION=$FOUND_VER" >> "$GITHUB_ENV"
           echo "Using Android CMake version: $FOUND_VER"
-          "$SDK_ROOT/cmake/$FOUND_VER/bin/cmake" --version 2>/dev/null || cmake --version
 
       # ------------------------------------------------------------------
       - name: Remove VR (and desktop-only leftovers)
@@ -95,7 +91,6 @@ jobs:
           rm -rf vr docs/vr
           rm -f RunVR-*.bat RunFlat.bat scripts/windows-release/*.bat scripts/windows-release/*.ps1
           rm -rf controls/research
-          # تأكد أن CMakeLists لا يزال يجد ما يحتاجه (خيارات VR كلها OFF افتراضياً)
           grep -n "vr/" CMakeLists.txt | head -40 || true
           test -f psxrecomp/runtime/runtime.cmake
           test -f generated/SLUS_012.70_dispatch.c
@@ -125,7 +120,7 @@ jobs:
         run: |
           mkdir -p "$WORK"
           if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
-            echo "$KEYSTORE_BASE64" \vert{} tr -d '\r\n ' \vert{} base64 -d > "$WORK/release-key.jks"
+            echo "$KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > "$WORK/release-key.jks"
             keytool -list -keystore "$WORK/release-key.jks" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" >/dev/null
             { echo "KS_PASS=$KEYSTORE_PASSWORD"; echo "KS_ALIAS=$KEY_ALIAS"; echo "KS_KEYPASS=$KEY_PASSWORD"; } >> "$GITHUB_ENV"
           else
@@ -164,7 +159,7 @@ jobs:
           android.nonTransitiveRClass=true
           EOF
 
-          cat > "$P/app/build.gradle" <<'EOF'
+          cat > "$P/app/build.gradle" <<EOF
           plugins { id 'com.android.application' }
           android {
               namespace 'com.mohu.game'
@@ -180,21 +175,21 @@ jobs:
                   externalNativeBuild {
                       cmake {
                           arguments "-DANDROID_STL=c++_shared",
-                                    "-DROOT=${System.getenv('ROOT')}",
-                                    "-DDEPS_DIR=${System.getenv('DEPS_DIR')}",
-                                    "-DGAME_DIR=${System.getenv('GAME_DIR')}"
+                                    "-DROOT=${ROOT}",
+                                    "-DDEPS_DIR=${DEPS_DIR}",
+                                    "-DGAME_DIR=${GAME_DIR}"
                       }
                   }
               }
               externalNativeBuild {
                   cmake {
                       path 'src/main/cpp/CMakeLists.txt'
-                      version System.getenv('ANDROID_CMAKE_VERSION')
+                      version '${ANDROID_CMAKE_VERSION}'
                   }
               }
               signingConfigs {
                   release {
-                      storeFile file("${System.getenv('WORK')}/release-key.jks")
+                      storeFile file("${WORK}/release-key.jks")
                       storePassword System.getenv('KS_PASS')
                       keyAlias System.getenv('KS_ALIAS')
                       keyPassword System.getenv('KS_KEYPASS')
@@ -218,4 +213,242 @@ jobs:
           ICON="$ROOT/assets/psxrecomp.png"
           [ -f "$ICON" ] || { ICON="$WORK/fallback_icon.png"; $IM -size 512x512 xc:"#1b5e20" "$ICON"; }
           for d in mdpi:48 hdpi:72 xhdpi:96 xxhdpi:144 xxxhdpi:192; do
-            mkdir -p "$P/app/src/main/res/mipmap-${d%%
+            mkdir -p "$P/app/src/main/res/mipmap-${d%%:*}"
+            $IM "$ICON" -resize "${d##*:}x${d##*:}" "$P/app/src/main/res/mipmap-${d%%:*}/ic_launcher.png"
+          done
+
+          cat > "$P/app/src/main/AndroidManifest.xml" <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-feature android:glEsVersion="0x00030000" android:required="true" />
+              <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+              <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
+              <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
+              <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+              <application
+                  android:label="MoH Underground"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher"
+                  android:allowBackup="false"
+                  android:requestLegacyExternalStorage="true"
+                  android:hardwareAccelerated="true">
+                  <activity
+                      android:name="com.mohu.game.MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTask"
+                      android:screenOrientation="sensorLandscape"
+                      android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|screenLayout|uiMode|navigation"
+                      android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > "$P/app/src/main/java/com/mohu/game/MainActivity.java" <<'EOF'
+          package com.mohu.game;
+
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Environment;
+          import android.provider.Settings;
+          import android.view.View;
+          import android.view.WindowManager;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.InputStream;
+          import org.libsdl.app.SDLActivity;
+
+          public class MainActivity extends SDLActivity {
+              private static final String GAME_DIR = "/storage/emulated/0/mohu";
+
+              private boolean hasStoragePermission() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
+                      return Environment.isExternalStorageManager();
+                  return checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE)
+                          == android.content.pm.PackageManager.PERMISSION_GRANTED;
+              }
+
+              private void requestStorage() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                      try {
+                          Intent i = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
+                          i.setData(Uri.parse("package:" + getPackageName()));
+                          startActivity(i);
+                      } catch (Throwable t) {
+                          try { startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)); }
+                          catch (Throwable ignored) { }
+                      }
+                  } else {
+                      requestPermissions(new String[] {
+                          android.Manifest.permission.READ_EXTERNAL_STORAGE,
+                          android.Manifest.permission.WRITE_EXTERNAL_STORAGE }, 1);
+                  }
+              }
+
+              private void seedConfig() {
+                  File dir = new File(GAME_DIR);
+                  dir.mkdirs();
+                  for (String n : new String[] {"game.toml", "game_options.toml"}) {
+                      File f = new File(dir, n);
+                      if (f.exists()) continue;
+                      try (InputStream in = getAssets().open(n);
+                           FileOutputStream out = new FileOutputStream(f)) {
+                          byte[] buf = new byte[8192];
+                          int len;
+                          while ((len = in.read(buf)) > 0) out.write(buf, 0, len);
+                      } catch (Throwable ignored) { }
+                  }
+              }
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  if (Build.VERSION.SDK_INT >= 28)
+                      getWindow().getAttributes().layoutInDisplayCutoutMode =
+                          WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                  if (hasStoragePermission()) seedConfig();
+                  else requestStorage();
+                  super.onCreate(b);
+              }
+
+              @Override
+              public void onWindowFocusChanged(boolean hasFocus) {
+                  super.onWindowFocusChanged(hasFocus);
+                  if (hasFocus)
+                      getWindow().getDecorView().setSystemUiVisibility(
+                          View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                          | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                          | View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+              }
+          }
+          EOF
+
+          cat > "$P/app/src/main/cpp/android_entry.c" <<'EOF'
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <unistd.h>
+          #include <sys/stat.h>
+          #include <android/log.h>
+
+          #ifndef GAME_DIR
+          #define GAME_DIR "/storage/emulated/0/mohu"
+          #endif
+
+          __attribute__((constructor))
+          static void mohu_android_init(void)
+          {
+              mkdir(GAME_DIR, 0775);
+              setenv("HOME", GAME_DIR, 1);
+              setenv("XDG_DATA_HOME", GAME_DIR, 1);
+              setenv("XDG_CONFIG_HOME", GAME_DIR, 1);
+              if (chdir(GAME_DIR) != 0)
+                  __android_log_print(ANDROID_LOG_ERROR, "MOHU", "chdir(%s) failed", GAME_DIR);
+              freopen(GAME_DIR "/last_log.txt", "w", stderr);
+              setvbuf(stderr, NULL, _IONBF, 0);
+              fprintf(stderr, "MOHU android init, cwd: %s\n", GAME_DIR);
+          }
+          EOF
+
+          cat > "$P/app/src/main/cpp/CMakeLists.txt" <<'EOF'
+          cmake_minimum_required(VERSION 3.24)
+          project(mohu_android LANGUAGES C CXX)
+
+          set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+          set(CMAKE_C_FLAGS_RELEASE   "-O1 -g0")
+          set(CMAKE_CXX_FLAGS_RELEASE "-O1 -g0")
+          if(NOT CMAKE_BUILD_TYPE)
+            set(CMAKE_BUILD_TYPE Release)
+          endif()
+
+          set(SDL_SHARED ON  CACHE BOOL "" FORCE)
+          set(SDL_STATIC OFF CACHE BOOL "" FORCE)
+          set(SDL_TEST   OFF CACHE BOOL "" FORCE)
+          add_subdirectory(${DEPS_DIR}/SDL2 SDL2-build)
+          include_directories(${DEPS_DIR}/SDL2/include)
+
+          set(PSXRECOMP_ROOT "${ROOT}/psxrecomp" CACHE PATH "" FORCE)
+          set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+          set(PSX_SDL3 OFF CACHE BOOL "" FORCE)
+          set(PSX_DEBUG_TOOLS OFF CACHE BOOL "" FORCE)
+          set(PSXRECOMP_REQUIRE_GAME_C ON CACHE BOOL "" FORCE)
+          set(MOHU_VR_DIAGNOSTICS OFF CACHE BOOL "" FORCE)
+          set(MOHU_PGXP OFF CACHE BOOL "" FORCE)
+          set(MOHU_RELEASE_TOOLS OFF CACHE BOOL "" FORCE)
+          set(MOHU_MKB_RESEARCH OFF CACHE BOOL "" FORCE)
+
+          macro(find_package _pkg)
+            if("${_pkg}" STREQUAL "SDL2")
+              set(SDL2_FOUND TRUE)
+              set(SDL2_LIBRARY SDL2)
+              set(SDL2_LIBRARIES SDL2)
+              set(SDL2_INCLUDE_DIR ${DEPS_DIR}/SDL2/include)
+              set(SDL2_INCLUDE_DIRS ${DEPS_DIR}/SDL2/include)
+            elseif("${_pkg}" STREQUAL "OpenGL")
+              set(OpenGL_FOUND TRUE)
+              set(OPENGL_FOUND TRUE)
+              set(OPENGL_LIBRARIES GLESv3 EGL)
+              set(OPENGL_gl_LIBRARY GLESv3)
+            else()
+              _find_package(${ARGV})
+            endif()
+          endmacro()
+
+          function(add_executable _name)
+            if("${_name}" STREQUAL "psx-runtime")
+              set(_args ${ARGN})
+              list(REMOVE_ITEM _args WIN32 MACOSX_BUNDLE)
+              add_library(${_name} SHARED ${_args})
+              set_target_properties(${_name} PROPERTIES OUTPUT_NAME main)
+            else()
+              _add_executable(${ARGV})
+            endif()
+          endfunction()
+
+          add_compile_options(-include SDL_main.h)
+          add_compile_definitions(__ANDROID__ PSX_ANDROID=1 MOHU_NO_VR=1)
+
+          add_subdirectory(${ROOT} game-build)
+
+          if(NOT TARGET psx-runtime)
+            message(FATAL_ERROR "psx-runtime target was not created")
+          endif()
+          target_sources(psx-runtime PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/android_entry.c)
+          target_compile_definitions(psx-runtime PRIVATE GAME_DIR="${GAME_DIR}")
+          target_link_libraries(psx-runtime PRIVATE SDL2 GLESv3 EGL android log m dl)
+          EOF
+          find "$P" -type f | grep -v '/org/libsdl/' | sort
+
+      # ------------------------------------------------------------------
+      - name: Build the APK
+        shell: bash
+        working-directory: build/android/proj
+        run: gradle assembleRelease -x lintVitalRelease --no-daemon --stacktrace 2>&1 | tee ../gradle.log
+
+      - name: Summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### Errors"
+            echo '```'
+            grep -E "error:|CMake Error|undefined (reference|symbol)|What went wrong|Execution failed|FAILED|fatal error" -A3 build/android/gradle.log 2>/dev/null | sed "s#$GITHUB_WORKSPACE/##g" | head -80
+            echo '```'
+            echo "### Game folder"
+            echo "Put 'Medal of Honor - Underground/' (cue + bin) in: $GAME_DIR"
+            echo "game.toml is copied there on first launch. Log: $GAME_DIR/last_log.txt"
+          } >> "$GITHUB_STEP_SUMMARY" || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mohu-android
+          path: |
+            build/android/proj/app/build/outputs/apk/release/*.apk
+            build/android/gradle.log
+          if-no-files-found: warn
