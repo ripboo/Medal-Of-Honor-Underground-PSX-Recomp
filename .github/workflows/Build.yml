@@ -7,6 +7,7 @@ env:
   ROOT: ${{ github.workspace }}
   WORK: ${{ github.workspace }}/build/android
   DEPS_DIR: ${{ github.workspace }}/build/android/deps
+  CMAKE_VERSION: "3.28.1"
   # مجلد اللعبة الخارجي على الهاتف: ضع فيه المجلد
   #   "Medal of Honor - Underground/"  (ملفات .cue و .bin)
   # وسيُنسخ إليه game.toml و game_options.toml تلقائياً عند أول تشغيل.
@@ -30,6 +31,22 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
+
+      # ------------------------------------------------------------------
+      - name: Install CMake 3.24+ for Android SDK
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}"
+          if [ ! -d "$SDK_ROOT/cmake/${CMAKE_VERSION}" ]; then
+            if command -v sdkmanager >/dev/null 2>&1; then
+              yes | sdkmanager --sdk_root="$SDK_ROOT" "cmake;${CMAKE_VERSION}"
+            else
+              sudo apt-get update && sudo apt-get install -y cmake
+            fi
+          fi
+          if [ -d "$SDK_ROOT/cmake/${CMAKE_VERSION}/bin" ]; then
+            echo "$SDK_ROOT/cmake/${CMAKE_VERSION}/bin" >> "$GITHUB_PATH"
+          fi
+          cmake --version
 
       # ------------------------------------------------------------------
       - name: Remove VR (and desktop-only leftovers)
@@ -106,7 +123,7 @@ jobs:
           android.nonTransitiveRClass=true
           EOF
 
-          cat > "$P/app/build.gradle" <<'EOF'
+          cat > "$P/app/build.gradle" <<EOF
           plugins { id 'com.android.application' }
           android {
               namespace 'com.mohu.game'
@@ -122,21 +139,21 @@ jobs:
                   externalNativeBuild {
                       cmake {
                           arguments "-DANDROID_STL=c++_shared",
-                                    "-DROOT=${System.getenv('ROOT')}",
-                                    "-DDEPS_DIR=${System.getenv('DEPS_DIR')}",
-                                    "-DGAME_DIR=${System.getenv('GAME_DIR')}"
+                                    "-DROOT=\${System.getenv('ROOT')}",
+                                    "-DDEPS_DIR=\${System.getenv('DEPS_DIR')}",
+                                    "-DGAME_DIR=\${System.getenv('GAME_DIR')}"
                       }
                   }
               }
               externalNativeBuild {
                   cmake {
                       path 'src/main/cpp/CMakeLists.txt'
-                      version '3.22.1'
+                      version '${CMAKE_VERSION}'
                   }
               }
               signingConfigs {
                   release {
-                      storeFile file("${System.getenv('WORK')}/release-key.jks")
+                      storeFile file("\${System.getenv('WORK')}/release-key.jks")
                       storePassword System.getenv('KS_PASS')
                       keyAlias System.getenv('KS_ALIAS')
                       keyPassword System.getenv('KS_KEYPASS')
@@ -306,7 +323,7 @@ jobs:
 
           # CMake غلاف يبني مشروعك الأصلي نفسه (CMakeLists.txt) لكن كمكتبة مشتركة libmain.so
           cat > "$P/app/src/main/cpp/CMakeLists.txt" <<'EOF'
-          cmake_minimum_required(VERSION 3.22)
+          cmake_minimum_required(VERSION 3.24)
           project(mohu_android LANGUAGES C CXX)
 
           set(CMAKE_POSITION_INDEPENDENT_CODE ON)
