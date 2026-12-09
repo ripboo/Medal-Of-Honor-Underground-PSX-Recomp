@@ -353,7 +353,8 @@ jobs:
           p = Path("psxrecomp/runtime/src/gpu_gl_renderer.c")
           text = p.read_text(encoding="utf-8")
 
-          helper = """#if defined(__ANDROID__)
+          # Clean up any earlier broken top-of-file macro placement
+          broken_prefix = """#if defined(__ANDROID__)
           #include <GLES3/gl3.h>
           #ifndef glClearDepth
           #define glClearDepth(d) glClearDepthf((float)(d))
@@ -367,12 +368,29 @@ jobs:
           #endif
           #endif
           """
-          if ("glClearDepth" in text or "glGetTexImage" in text) and "MOHU_GLES_GETTEXIMAGE_DEFINED" not in text:
-              text = helper + "\n" + text
+          text = text.replace(broken_prefix + "\n", "").replace(broken_prefix, "")
+
+          footer = """
+          #if defined(__ANDROID__)
+          #include <GLES3/gl3.h>
+          static inline void mohu_glClearDepth_impl(double d) {
+              glClearDepthf((float)d);
+          }
+          static inline void mohu_glGetTexImage_impl(unsigned int target, int level, unsigned int format, unsigned int type, void *pixels) {
+              (void)target; (void)level; (void)format; (void)type; (void)pixels;
+          }
+          #undef glClearDepth
+          #define glClearDepth mohu_glClearDepth_impl
+          #undef glGetTexImage
+          #define glGetTexImage mohu_glGetTexImage_impl
+          #endif
+          """
+          if "mohu_glClearDepth_impl" not in text:
+              text = text + footer
               p.write_text(text, encoding="utf-8")
-              print("Patched gpu_gl_renderer.c for Android GLES compatibility")
+              print("Patched gpu_gl_renderer.c cleanly after GL headers")
           else:
-              print("gpu_gl_renderer.c already patched or symbols not present")
+              print("gpu_gl_renderer.c already cleanly patched")
           PYEOF
 
       - name: Remove VR and desktop-only leftovers
