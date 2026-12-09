@@ -573,11 +573,54 @@ jobs:
           import java.io.File;
           import java.io.FileOutputStream;
           import java.io.InputStream;
+          import java.io.PrintWriter;
+          import java.io.StringWriter;
+          import java.nio.charset.StandardCharsets;
+          import java.text.SimpleDateFormat;
+          import java.util.Date;
+          import java.util.Locale;
 
           public class MainActivity extends NativeActivity {
               private static final String GAME_DIR = "/storage/emulated/0/mohu";
+              private static final String LOG_FILE = GAME_DIR + "/last_log.txt";
               private FrameLayout touchOverlay;
               private boolean controlsVisible = true;
+              private Thread.UncaughtExceptionHandler previousHandler;
+
+              private synchronized void appendExternalLog(String tag, String message) {
+                  try {
+                      File dir = new File(GAME_DIR);
+                      if (!dir.exists()) {
+                          dir.mkdirs();
+                      }
+                      String ts = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(new Date());
+                      String line = "[" + ts + "] [" + tag + "] " + message + "\n";
+                      try (FileOutputStream out = new FileOutputStream(LOG_FILE, true)) {
+                          out.write(line.getBytes(StandardCharsets.UTF_8));
+                          out.flush();
+                      }
+                  } catch (Throwable ignored) { }
+              }
+
+              private void logThrowable(String tag, String contextMsg, Throwable t) {
+                  StringWriter sw = new StringWriter();
+                  t.printStackTrace(new PrintWriter(sw));
+                  appendExternalLog(tag, contextMsg + ": " + t + "\n" + sw.toString());
+              }
+
+              private void installCrashLogger() {
+                  if (previousHandler != null) return;
+                  previousHandler = Thread.getDefaultUncaughtExceptionHandler();
+                  Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
+                      @Override
+                      public void uncaughtException(Thread thread, Throwable throwable) {
+                          logThrowable("JAVA_CRASH", "Uncaught exception in thread '" + thread.getName() + "'", throwable);
+                          if (previousHandler != null) {
+                              previousHandler.uncaughtException(thread, throwable);
+                          }
+                      }
+                  });
+              }
 
               private boolean hasStoragePermission() {
                   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
@@ -587,14 +630,16 @@ jobs:
               }
 
               private void requestStorage() {
+                  appendExternalLog("JAVA_PERM", "Requesting external storage permission");
                   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                       try {
                           Intent i = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
                           i.setData(Uri.parse("package:" + getPackageName()));
                           startActivity(i);
                       } catch (Throwable t) {
+                          logThrowable("JAVA_PERM", "Fallback to MANAGE_ALL_FILES_ACCESS_PERMISSION", t);
                           try { startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)); }
-                          catch (Throwable ignored) { }
+                          catch (Throwable t2) { logThrowable("JAVA_PERM", "Failed to open storage settings", t2); }
                       }
                   } else {
                       requestPermissions(new String[] {
@@ -605,7 +650,10 @@ jobs:
 
               private void seedConfig() {
                   File dir = new File(GAME_DIR);
-                  dir.mkdirs();
+                  if (!dir.mkdirs() && !dir.isDirectory()) {
+                      appendExternalLog("JAVA_FS", "Failed to create GAME_DIR: " + GAME_DIR);
+                      return;
+                  }
                   for (String n : new String[] {"game.toml", "game_options.toml"}) {
                       File f = new File(dir, n);
                       if (f.exists()) continue;
@@ -614,7 +662,11 @@ jobs:
                           byte[] buf = new byte[8192];
                           int len;
                           while ((len = in.read(buf)) > 0) out.write(buf, 0, len);
-                      } catch (Throwable ignored) { }
+                          out.flush();
+                          appendExternalLog("JAVA_FS", "Seeded config file: " + n);
+                      } catch (Throwable t) {
+                          logThrowable("JAVA_FS", "Failed seeding config " + n, t);
+                      }
                   }
               }
 
@@ -622,10 +674,14 @@ jobs:
                   runOnUiThread(new Runnable() {
                       @Override
                       public void run() {
-                          long now = SystemClock.uptimeMillis();
-                          int action = down ? KeyEvent.ACTION_DOWN : KeyEvent.ACTION_UP;
-                          KeyEvent ev = new KeyEvent(now, now, action, keyCode, 0);
-                          dispatchKeyEvent(ev);
+                          try {
+                              long now = SystemClock.uptimeMillis();
+                              int action = down ? KeyEvent.ACTION_DOWN : KeyEvent.ACTION_UP;
+                              KeyEvent ev = new KeyEvent(now, now, action, keyCode, 0);
+                              dispatchKeyEvent(ev);
+                          } catch (Throwable t) {
+                              logThrowable("JAVA_INPUT", "dispatchKeyEvent failed for keyCode=" + keyCode, t);
+                          }
                       }
                   });
               }
@@ -781,6 +837,8 @@ jobs:
 
               @Override
               protected void onCreate(Bundle b) {
+                  installCrashLogger();
+                  appendExternalLog("JAVA_LIFE", "onCreate start, SDK_INT=" + Build.VERSION.SDK_INT);
                   getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                   if (Build.VERSION.SDK_INT >= 28)
                       getWindow().getAttributes().layoutInDisplayCutoutMode =
@@ -789,6 +847,16 @@ jobs:
                   else requestStorage();
                   super.onCreate(b);
                   setupTouchControls();
+                  appendExternalLog("JAVA_LIFE", "onCreate complete");
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  appendExternalLog("JAVA_LIFE", "onResume, hasStorage=" + hasStoragePermission());
+                  if (hasStoragePermission()) {
+                      seedConfig();
+                  }
               }
 
               @Override
@@ -804,28 +872,98 @@ jobs:
           EOF
 
           cat > "$P/app/src/main/cpp/android_entry.c" <<'EOF'
+          #include <errno.h>
+          #include <signal.h>
           #include <stdio.h>
           #include <stdlib.h>
-          #include <unistd.h>
+          #include <string.h>
           #include <sys/stat.h>
+          #include <time.h>
+          #include <unistd.h>
           #include <android/log.h>
 
           #ifndef GAME_DIR
           #define GAME_DIR "/storage/emulated/0/mohu"
           #endif
 
+          #define MOHU_LOG_PATH GAME_DIR "/last_log.txt"
+
+          static void mohu_write_line(const char *level, const char *msg)
+          {
+              mkdir(GAME_DIR, 0775);
+              FILE *f = fopen(MOHU_LOG_PATH, "a");
+              if (!f) {
+                  __android_log_print(ANDROID_LOG_ERROR, "MOHU", "[%s] %s (log open err: %s)",
+                                      level, msg, strerror(errno));
+                  return;
+              }
+              time_t now = time(NULL);
+              struct tm tm_now;
+              localtime_r(&now, &tm_now);
+              char ts[32];
+              strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm_now);
+              fprintf(f, "[%s] [%s] %s\n", ts, level, msg);
+              fflush(f);
+              fclose(f);
+              __android_log_print(ANDROID_LOG_INFO, "MOHU", "[%s] %s", level, msg);
+          }
+
+          static void mohu_signal_handler(int sig, siginfo_t *info, void *ucontext)
+          {
+              (void)ucontext;
+              char buf[256];
+              const char *sig_name = "UNKNOWN";
+              switch (sig) {
+                  case SIGSEGV: sig_name = "SIGSEGV"; break;
+                  case SIGABRT: sig_name = "SIGABRT"; break;
+                  case SIGBUS:  sig_name = "SIGBUS";  break;
+                  case SIGILL:  sig_name = "SIGILL";  break;
+                  case SIGFPE:  sig_name = "SIGFPE";  break;
+                  default: break;
+              }
+              snprintf(buf, sizeof(buf), "Fatal native signal %d (%s), fault_addr=%p, si_code=%d",
+                       sig, sig_name, info ? info->si_addr : NULL, info ? info->si_code : 0);
+              mohu_write_line("NATIVE_CRASH", buf);
+              _exit(128 + sig);
+          }
+
+          static void mohu_install_signal_handlers(void)
+          {
+              struct sigaction sa;
+              memset(&sa, 0, sizeof(sa));
+              sa.sa_sigaction = mohu_signal_handler;
+              sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+              sigemptyset(&sa.sa_mask);
+              const int signals[] = { SIGSEGV, SIGABRT, SIGBUS, SIGILL, SIGFPE };
+              for (size_t i = 0; i < sizeof(signals) / sizeof(signals[0]); ++i) {
+                  sigaction(signals[i], &sa, NULL);
+              }
+          }
+
           __attribute__((constructor))
           static void mohu_android_init(void)
           {
-              mkdir(GAME_DIR, 0775);
+              mohu_install_signal_handlers();
+              if (mkdir(GAME_DIR, 0775) != 0 && errno != EEXIST) {
+                  char err_buf[256];
+                  snprintf(err_buf, sizeof(err_buf), "mkdir(%s) failed: %s", GAME_DIR, strerror(errno));
+                  mohu_write_line("NATIVE_ERR", err_buf);
+              }
               setenv("HOME", GAME_DIR, 1);
               setenv("XDG_DATA_HOME", GAME_DIR, 1);
               setenv("XDG_CONFIG_HOME", GAME_DIR, 1);
-              if (chdir(GAME_DIR) != 0)
-                  __android_log_print(ANDROID_LOG_ERROR, "MOHU", "chdir(%s) failed", GAME_DIR);
-              freopen(GAME_DIR "/last_log.txt", "w", stderr);
-              setvbuf(stderr, NULL, _IONBF, 0);
-              fprintf(stderr, "MOHU android init, cwd: %s\n", GAME_DIR);
+              if (chdir(GAME_DIR) != 0) {
+                  char err_buf[256];
+                  snprintf(err_buf, sizeof(err_buf), "chdir(%s) failed: %s", GAME_DIR, strerror(errno));
+                  mohu_write_line("NATIVE_ERR", err_buf);
+              }
+              if (!freopen(MOHU_LOG_PATH, "a", stderr)) {
+                  __android_log_print(ANDROID_LOG_ERROR, "MOHU", "freopen(%s) failed: %s",
+                                      MOHU_LOG_PATH, strerror(errno));
+              } else {
+                  setvbuf(stderr, NULL, _IONBF, 0);
+              }
+              mohu_write_line("NATIVE_INIT", "MOHU android init complete, cwd=" GAME_DIR);
           }
           EOF
 
@@ -875,12 +1013,32 @@ jobs:
 
           add_subdirectory(${ROOT} game-build)
 
-          if(NOT TARGET psx-runtime)
-            message(FATAL_ERROR "psx-runtime target was not created")
+          set(_mohu_link_targets "")
+          if(TARGET psx-runtime)
+            list(APPEND _mohu_link_targets psx-runtime)
+            target_sources(psx-runtime PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/android_entry.c)
+            target_compile_definitions(psx-runtime PRIVATE GAME_DIR="${GAME_DIR}")
+            target_link_libraries(psx-runtime PRIVATE GLESv3 EGL android log m dl)
           endif()
-          target_sources(psx-runtime PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/android_entry.c)
-          target_compile_definitions(psx-runtime PRIVATE GAME_DIR="${GAME_DIR}")
-          target_link_libraries(psx-runtime PRIVATE GLESv3 EGL android log m dl)
+
+          if(TARGET Medal_of_Honor_Underground_Recomp)
+            list(APPEND _mohu_link_targets Medal_of_Honor_Underground_Recomp)
+          endif()
+
+          if(TARGET Medal_of_Honor_Underground_Recompiled)
+            list(APPEND _mohu_link_targets Medal_of_Honor_Underground_Recompiled)
+          endif()
+
+          if(NOT TARGET main)
+            add_library(main SHARED ${CMAKE_CURRENT_SOURCE_DIR}/android_entry.c)
+            target_compile_definitions(main PRIVATE GAME_DIR="${GAME_DIR}")
+            set_target_properties(main PROPERTIES C_VISIBILITY_PRESET default CXX_VISIBILITY_PRESET default)
+            if(_mohu_link_targets)
+              target_link_libraries(main PRIVATE ${_mohu_link_targets} GLESv3 EGL android log m dl)
+            else()
+              target_link_libraries(main PRIVATE GLESv3 EGL android log m dl)
+            endif()
+          endif()
           EOF
           find "$P" -type f | sort
 
