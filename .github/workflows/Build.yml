@@ -149,6 +149,136 @@ jobs:
               print("No getrandom call found in host_session_nonce.c")
           PYEOF
 
+      - name: Patch psx_fiber.c for Android without ucontext.h
+        run: |
+          python3 - <<'PYEOF'
+          from pathlib import Path
+
+          p = Path("psxrecomp/runtime/src/psx_fiber.c")
+          text = p.read_text(encoding="utf-8")
+
+          if "makecontext" in text or "getcontext" in text or "swapcontext" in text:
+              compat_block = """#if defined(__ANDROID__) || !defined(__GLIBC__)
+          #include <setjmp.h>
+          #include <signal.h>
+          #include <stdint.h>
+          #include <stdlib.h>
+
+          typedef struct {
+              sigjmp_buf jb;
+              void (*entry)(void);
+              uintptr_t arg0;
+              uintptr_t arg1;
+              void *stack_sp;
+              size_t stack_size;
+              int initialized;
+          } mohu_ucontext_t;
+
+          #undef ucontext_t
+          #define ucontext_t mohu_ucontext_t
+
+          static __thread mohu_ucontext_t *mohu_boot_ctx = NULL;
+          static __thread sigjmp_buf *mohu_boot_return_jb = NULL;
+
+          static void mohu_sigalt_trampoline(int sig) {
+              (void)sig;
+              mohu_ucontext_t *ctx = mohu_boot_ctx;
+              sigjmp_buf *ret_jb = mohu_boot_return_jb;
+              if (sigsetjmp(ctx->jb, 0) == 0) {
+                  if (ret_jb) {
+                      siglongjmp(*ret_jb, 1);
+                  }
+              }
+              void (*fn2)(uintptr_t, uintptr_t) = (void (*)(uintptr_t, uintptr_t))ctx->entry;
+              if (fn2) {
+                  fn2(ctx->arg0, ctx->arg1);
+              }
+              abort();
+          }
+
+          static int mohu_getcontext(mohu_ucontext_t *ucp) {
+              if (!ucp) return -1;
+              ucp->entry = NULL;
+              ucp->arg0 = 0;
+              ucp->arg1 = 0;
+              ucp->stack_sp = NULL;
+              ucp->stack_size = 0;
+              ucp->initialized = 0;
+              return sigsetjmp(ucp->jb, 0);
+          }
+
+          static void mohu_makecontext(mohu_ucontext_t *ucp, void (*func)(void), int argc, ...) {
+              if (!ucp || !func) return;
+              ucp->entry = func;
+              ucp->arg0 = 0;
+              ucp->arg1 = 0;
+              if (argc > 0) {
+                  __builtin_va_list ap;
+                  __builtin_va_start(ap, argc);
+                  if (argc >= 1) ucp->arg0 = __builtin_va_arg(ap, uintptr_t);
+                  if (argc >= 2) ucp->arg1 = __builtin_va_arg(ap, uintptr_t);
+                  __builtin_va_end(ap);
+              }
+
+              stack_t ss, old_ss;
+              memset(&ss, 0, sizeof(ss));
+              size_t alt_sz = (ucp->stack_size >= (size_t)SIGSTKSZ) ? ucp->stack_size : (size_t)SIGSTKSZ;
+              void *alt_mem = ucp->stack_sp ? ucp->stack_sp : malloc(alt_sz);
+              if (!alt_mem) return;
+              ss.ss_sp = alt_mem;
+              ss.ss_size = alt_sz;
+              ss.ss_flags = 0;
+              sigaltstack(&ss, &old_ss);
+
+              struct sigaction sa, old_sa;
+              memset(&sa, 0, sizeof(sa));
+              sa.sa_handler = mohu_sigalt_trampoline;
+              sigemptyset(&sa.sa_mask);
+              sa.sa_flags = SA_ONSTACK;
+              sigaction(SIGUSR2, &sa, &old_sa);
+
+              sigjmp_buf ret_jb;
+              mohu_boot_ctx = ucp;
+              mohu_boot_return_jb = &ret_jb;
+              if (sigsetjmp(ret_jb, 0) == 0) {
+                  raise(SIGUSR2);
+              }
+              mohu_boot_ctx = NULL;
+              mohu_boot_return_jb = NULL;
+
+              sigaction(SIGUSR2, &old_sa, NULL);
+              sigaltstack(&old_ss, NULL);
+              if (!ucp->stack_sp && alt_mem) {
+                  free(alt_mem);
+              }
+              ucp->initialized = 1;
+          }
+
+          static int mohu_swapcontext(mohu_ucontext_t *oucp, mohu_ucontext_t *ucp) {
+              if (!oucp || !ucp) return -1;
+              if (sigsetjmp(oucp->jb, 0) == 0) {
+                  siglongjmp(ucp->jb, 1);
+              }
+              return 0;
+          }
+
+          #define getcontext(p) mohu_getcontext((p))
+          #define makecontext mohu_makecontext
+          #define swapcontext(o, n) mohu_swapcontext((o), (n))
+          #else
+          #include <ucontext.h>
+          #endif
+          """
+              if "#include <ucontext.h>" in text:
+                  text = text.replace("#include <ucontext.h>", compat_block, 1)
+              else:
+                  text = compat_block + "\n" + text
+              p.write_text(text, encoding="utf-8")
+              print("Patched psx_fiber.c for Android without ucontext.h")
+          else:
+              print("No ucontext functions found in psx_fiber.c")
+          PYEOF
+
       - name: Remove VR and desktop-only leftovers
         run: |
           rm -rf vr docs/vr
