@@ -165,27 +165,24 @@ jobs:
           #include <stdint.h>
           #include <stdlib.h>
 
-          typedef struct mohu_ucontext_s {
+          typedef struct mohu_ctx_impl_s {
               sigjmp_buf jb;
               void (*entry)(void);
               uintptr_t arg0;
               uintptr_t arg1;
               stack_t uc_stack;
-              struct mohu_ucontext_s *uc_link;
+              struct mohu_ctx_impl_s *uc_link;
               int initialized;
-          } mohu_ucontext_t;
+          } mohu_ctx_impl_t;
 
-          #ifndef MOHU_UCONTEXT_DEFINED
-          #define MOHU_UCONTEXT_DEFINED 1
-          typedef mohu_ucontext_t ucontext_t;
-          #endif
+          #define ucontext_t mohu_ctx_impl_t
 
-          static __thread mohu_ucontext_t *mohu_boot_ctx = NULL;
+          static __thread mohu_ctx_impl_t *mohu_boot_ctx = NULL;
           static __thread sigjmp_buf *mohu_boot_return_jb = NULL;
 
           static void mohu_sigalt_trampoline(int sig) {
               (void)sig;
-              mohu_ucontext_t *ctx = mohu_boot_ctx;
+              mohu_ctx_impl_t *ctx = mohu_boot_ctx;
               sigjmp_buf *ret_jb = mohu_boot_return_jb;
               if (sigsetjmp(ctx->jb, 0) == 0) {
                   if (ret_jb) {
@@ -199,13 +196,13 @@ jobs:
               abort();
           }
 
-          static int mohu_getcontext(mohu_ucontext_t *ucp) {
+          static int mohu_getcontext(mohu_ctx_impl_t *ucp) {
               if (!ucp) return -1;
               memset(ucp, 0, sizeof(*ucp));
               return sigsetjmp(ucp->jb, 0);
           }
 
-          static void mohu_makecontext(mohu_ucontext_t *ucp, void (*func)(void), int argc, ...) {
+          static void mohu_makecontext(mohu_ctx_impl_t *ucp, void (*func)(void), int argc, ...) {
               if (!ucp || !func) return;
               ucp->entry = func;
               ucp->arg0 = 0;
@@ -254,7 +251,7 @@ jobs:
               ucp->initialized = 1;
           }
 
-          static int mohu_swapcontext(mohu_ucontext_t *oucp, mohu_ucontext_t *ucp) {
+          static int mohu_swapcontext(mohu_ctx_impl_t *oucp, mohu_ctx_impl_t *ucp) {
               if (!oucp || !ucp) return -1;
               if (sigsetjmp(oucp->jb, 0) == 0) {
                   siglongjmp(ucp->jb, 1);
@@ -275,6 +272,55 @@ jobs:
               print("Patched psx_fiber.c for Android without ucontext.h")
           else:
               print("No ucontext functions found in psx_fiber.c")
+          PYEOF
+
+      - name: Patch dma.c for Android timespec_get compatibility
+        run: |
+          python3 - <<'PYEOF'
+          from pathlib import Path
+
+          p = Path("psxrecomp/runtime/src/dma.c")
+          text = p.read_text(encoding="utf-8")
+
+          helper = """#if defined(__ANDROID__) && (!defined(__ANDROID_API__) || __ANDROID_API__ < 29)
+          #include <time.h>
+          #ifndef TIME_UTC
+          #define TIME_UTC 1
+          #endif
+          #define timespec_get(ts, base) clock_gettime(CLOCK_REALTIME, (ts))
+          #endif
+          """
+          if "timespec_get" in text and "clock_gettime(CLOCK_REALTIME" not in text:
+              text = helper + "\n" + text
+              p.write_text(text, encoding="utf-8")
+              print("Patched dma.c for Android timespec_get compatibility")
+          else:
+              print("dma.c already patched or timespec_get not present")
+          PYEOF
+
+      - name: Patch launcher_imgui.cpp for SDL3 Android storage API
+        run: |
+          python3 - <<'PYEOF'
+          from pathlib import Path
+
+          p = Path("recomp-ui/src/common/backends/imgui/launcher_imgui.cpp")
+          text = p.read_text(encoding="utf-8")
+
+          replacements = {
+              "SDL_AndroidGetInternalStoragePath": "SDL_GetAndroidInternalStoragePath",
+              "SDL_AndroidGetExternalStoragePath": "SDL_GetAndroidExternalStoragePath",
+              "SDL_AndroidGetExternalStorageState": "SDL_GetAndroidExternalStorageState",
+          }
+          changed = False
+          for old, new in replacements.items():
+              if old in text:
+                  text = text.replace(old, new)
+                  changed = True
+          if changed:
+              p.write_text(text, encoding="utf-8")
+              print("Patched launcher_imgui.cpp to SDL3 Android storage functions")
+          else:
+              print("No SDL2 Android storage names found in launcher_imgui.cpp")
           PYEOF
 
       - name: Remove VR and desktop-only leftovers
