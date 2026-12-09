@@ -1,5 +1,5 @@
 name: build-android
-# ضعه في: .github/workflows/build-android.yml
+
 on:
   workflow_dispatch:
 
@@ -7,9 +7,6 @@ env:
   ROOT: ${{ github.workspace }}
   WORK: ${{ github.workspace }}/build/android
   DEPS_DIR: ${{ github.workspace }}/build/android/deps
-  # مجلد اللعبة الخارجي على الهاتف: ضع فيه المجلد
-  #   "Medal of Honor - Underground/"  (ملفات .cue و .bin)
-  # وسيُنسخ إليه game.toml و game_options.toml تلقائياً عند أول تشغيل.
   GAME_DIR: /storage/emulated/0/mohu
 
 jobs:
@@ -25,13 +22,12 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: "17"
 
       - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.9'
+          gradle-version: "8.9"
 
-      # ------------------------------------------------------------------
       - name: Install CMake 3.24+ and host build tools
         run: |
           sudo apt-get update && sudo apt-get install -y ninja-build g++
@@ -53,9 +49,9 @@ jobs:
 
           if [ -z "$FOUND_VER" ] && command -v sdkmanager >/dev/null 2>&1; then
             LATEST_PKG=$(sdkmanager --sdk_root="$SDK_ROOT" --list 2>/dev/null \
-              | grep -oE 'cmake;[0-9]+\.[0-9]+\.[0-9]+' \
+              | grep -oE "cmake;[0-9]+\.[0-9]+\.[0-9]+" \
               | sort -V \
-              | awk -F';' '{
+              | awk -F";" '{
                   split($2, a, ".");
                   if (a[1] > 3 || (a[1] == 3 && a[2] >= 24)) print $0
                 }' \
@@ -68,7 +64,7 @@ jobs:
 
           if [ -z "$FOUND_VER" ]; then
             sudo apt-get install -y cmake
-            SYS_VER=$(cmake --version | head -n1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')
+            SYS_VER=$(cmake --version | head -n1 | grep -oE "[0-9]+\.[0-9]+\.[0-9]+")
             SYS_MAJOR=$(echo "$SYS_VER" | cut -d. -f1)
             SYS_MINOR=$(echo "$SYS_VER" | cut -d. -f2)
             if [ "${SYS_MAJOR:-0}" -gt 3 ] || { [ "${SYS_MAJOR:-0}" -eq 3 ] && [ "${SYS_MINOR:-0}" -ge 24 ]; }; then
@@ -87,7 +83,6 @@ jobs:
           echo "ANDROID_CMAKE_VERSION=$FOUND_VER" >> "$GITHUB_ENV"
           echo "Using Android CMake version: $FOUND_VER"
 
-      # ------------------------------------------------------------------
       - name: Patch GenerateOpenBios.cmake for host emitter build
         run: |
           python3 - <<'PY'
@@ -128,8 +123,7 @@ jobs:
           print("Patched GenerateOpenBios.cmake to build emitter for host")
           PY
 
-      # ------------------------------------------------------------------
-      - name: Remove VR (and desktop-only leftovers)
+      - name: Remove VR and desktop-only leftovers
         run: |
           rm -rf vr docs/vr
           rm -f RunVR-*.bat RunFlat.bat scripts/windows-release/*.bat scripts/windows-release/*.ps1
@@ -138,14 +132,13 @@ jobs:
           test -f psxrecomp/runtime/runtime.cmake
           test -f generated/SLUS_012.70_dispatch.c
 
-      - name: Inspect framework (diagnostics, for the log only)
+      - name: Inspect framework diagnostics
         run: |
           echo "== SDL / GL / executable handling in runtime.cmake =="
           grep -nE "find_package|FetchContent|SDL|OpenGL|GLES|glad|add_executable|WIN32_EXECUTABLE|PSX_SDL3|ANDROID" psxrecomp/runtime/runtime.cmake | head -120 || true
           echo "== psxrecomp top level =="
           ls psxrecomp psxrecomp/runtime psxrecomp/lib 2>/dev/null | head -80
 
-      # ------------------------------------------------------------------
       - name: Fetch SDL2
         run: |
           mkdir -p "$DEPS_DIR"
@@ -153,8 +146,7 @@ jobs:
           curl -fsSL https://github.com/libsdl-org/SDL/releases/download/release-2.30.9/SDL2-2.30.9.tar.gz | tar xz
           mv SDL2-2.30.9 SDL2
 
-      # ------------------------------------------------------------------
-      - name: Prepare keystore (secrets if present, otherwise a generated one)
+      - name: Prepare keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -163,7 +155,7 @@ jobs:
         run: |
           mkdir -p "$WORK"
           if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
-            echo "$KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > "$WORK/release-key.jks"
+            echo "$KEYSTORE_BASE64" | tr -d "\r\n " | base64 -d > "$WORK/release-key.jks"
             keytool -list -keystore "$WORK/release-key.jks" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" >/dev/null
             { echo "KS_PASS=$KEYSTORE_PASSWORD"; echo "KS_ALIAS=$KEY_ALIAS"; echo "KS_KEYPASS=$KEY_PASSWORD"; } >> "$GITHUB_ENV"
           else
@@ -172,7 +164,6 @@ jobs:
             { echo "KS_PASS=android"; echo "KS_ALIAS=mohu"; echo "KS_KEYPASS=android"; } >> "$GITHUB_ENV"
           fi
 
-      # ------------------------------------------------------------------
       - name: Generate the Gradle project
         run: |
           P="$WORK/proj"
@@ -465,9 +456,8 @@ jobs:
           target_compile_definitions(psx-runtime PRIVATE GAME_DIR="${GAME_DIR}")
           target_link_libraries(psx-runtime PRIVATE SDL2 GLESv3 EGL android log m dl)
           EOF
-          find "$P" -type f | grep -v '/org/libsdl/' | sort
+          find "$P" -type f | grep -v "/org/libsdl/" | sort
 
-      # ------------------------------------------------------------------
       - name: Build the APK
         shell: bash
         working-directory: build/android/proj
