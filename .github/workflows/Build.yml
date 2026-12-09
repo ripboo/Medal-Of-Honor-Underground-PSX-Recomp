@@ -31,10 +31,8 @@ jobs:
       - name: Install CMake 3.24+ and host build tools
         run: |
           sudo apt-get update && sudo apt-get install -y ninja-build g++
-
           SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}"
           mkdir -p "$SDK_ROOT/cmake"
-
           FOUND_VER=""
           for d in "$SDK_ROOT/cmake"/*; do
             [ -d "$d" ] || continue
@@ -46,22 +44,13 @@ jobs:
               break
             fi
           done
-
           if [ -z "$FOUND_VER" ] && command -v sdkmanager >/dev/null 2>&1; then
-            LATEST_PKG=$(sdkmanager --sdk_root="$SDK_ROOT" --list 2>/dev/null \
-              | grep -oE "cmake;[0-9]+\.[0-9]+\.[0-9]+" \
-              | sort -V \
-              | awk -F";" '{
-                  split($2, a, ".");
-                  if (a[1] > 3 || (a[1] == 3 && a[2] >= 24)) print $0
-                }' \
-              | tail -n 1)
+            LATEST_PKG=$(sdkmanager --sdk_root="$SDK_ROOT" --list 2>/dev/null | grep -oE "cmake;[0-9]+\.[0-9]+\.[0-9]+" | sort -V | awk -F";" "{ split(\$2, a, \".\"); if (a[1] > 3 || (a[1] == 3 && a[2] >= 24)) print \$0 }" | tail -n 1)
             if [ -n "$LATEST_PKG" ]; then
               yes | sdkmanager --sdk_root="$SDK_ROOT" "$LATEST_PKG" >/dev/null
               FOUND_VER="${LATEST_PKG#cmake;}"
             fi
           fi
-
           if [ -z "$FOUND_VER" ]; then
             sudo apt-get install -y cmake
             SYS_VER=$(cmake --version | head -n1 | grep -oE "[0-9]+\.[0-9]+\.[0-9]+")
@@ -75,7 +64,6 @@ jobs:
               FOUND_VER="$SYS_VER"
             fi
           fi
-
           test -n "$FOUND_VER" || { echo "Failed to obtain CMake >= 3.24"; exit 1; }
           if [ -d "$SDK_ROOT/cmake/$FOUND_VER/bin" ]; then
             echo "$SDK_ROOT/cmake/$FOUND_VER/bin" >> "$GITHUB_PATH"
@@ -85,43 +73,49 @@ jobs:
 
       - name: Patch GenerateOpenBios.cmake for host emitter build
         run: |
-          python3 - <<'PY'
+          python3 - <<'PYEOF'
           from pathlib import Path
 
           p = Path("psxrecomp/cmake/GenerateOpenBios.cmake")
           text = p.read_text(encoding="utf-8")
 
-          old_block = '''    set(_args -S "${PSXRECOMP_ROOT}/recompiler" -B "${_build}"
-        -G "${CMAKE_GENERATOR}" -DCMAKE_BUILD_TYPE=Release
-        -DBUILD_TESTING=OFF -DPSXRECOMP_ENABLE_CHD=OFF
-        "-DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}"
-        "-DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}")
-    if(CMAKE_MAKE_PROGRAM)
-        list(APPEND _args "-DCMAKE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}")
-    endif()
-    if(CMAKE_TOOLCHAIN_FILE)
-        list(APPEND _args "-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}")
-    endif()'''
+          old_lines = [
+              '    set(_args -S "${PSXRECOMP_ROOT}/recompiler" -B "${_build}"',
+              '        -G "${CMAKE_GENERATOR}" -DCMAKE_BUILD_TYPE=Release',
+              '        -DBUILD_TESTING=OFF -DPSXRECOMP_ENABLE_CHD=OFF',
+              '        "-DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}"',
+              '        "-DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}")',
+              '    if(CMAKE_MAKE_PROGRAM)',
+              '        list(APPEND _args "-DCMAKE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}")',
+              '    endif()',
+              '    if(CMAKE_TOOLCHAIN_FILE)',
+              '        list(APPEND _args "-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}")',
+              '    endif()',
+          ]
+          old_block = "\n".join(old_lines)
 
-          new_block = '''    set(_host_c "/usr/bin/cc")
-    if(NOT EXISTS "${_host_c}")
-        set(_host_c "cc")
-    endif()
-    set(_host_cxx "/usr/bin/c++")
-    if(NOT EXISTS "${_host_cxx}")
-        set(_host_cxx "c++")
-    endif()
-    set(_args -S "${PSXRECOMP_ROOT}/recompiler" -B "${_build}"
-        -G "${CMAKE_GENERATOR}" -DCMAKE_BUILD_TYPE=Release
-        -DBUILD_TESTING=OFF -DPSXRECOMP_ENABLE_CHD=OFF
-        "-DCMAKE_C_COMPILER=${_host_c}"
-        "-DCMAKE_CXX_COMPILER=${_host_cxx}"
-        "-DCMAKE_TOOLCHAIN_FILE=")'''
+          new_lines = [
+              '    set(_host_c "/usr/bin/cc")',
+              '    if(NOT EXISTS "${_host_c}")',
+              '        set(_host_c "cc")',
+              '    endif()',
+              '    set(_host_cxx "/usr/bin/c++")',
+              '    if(NOT EXISTS "${_host_cxx}")',
+              '        set(_host_cxx "c++")',
+              '    endif()',
+              '    set(_args -S "${PSXRECOMP_ROOT}/recompiler" -B "${_build}"',
+              '        -G "${CMAKE_GENERATOR}" -DCMAKE_BUILD_TYPE=Release',
+              '        -DBUILD_TESTING=OFF -DPSXRECOMP_ENABLE_CHD=OFF',
+              '        "-DCMAKE_C_COMPILER=${_host_c}"',
+              '        "-DCMAKE_CXX_COMPILER=${_host_cxx}"',
+              '        "-DCMAKE_TOOLCHAIN_FILE=")',
+          ]
+          new_block = "\n".join(new_lines)
 
           assert old_block in text, "Expected block not found in GenerateOpenBios.cmake"
           p.write_text(text.replace(old_block, new_block, 1), encoding="utf-8")
           print("Patched GenerateOpenBios.cmake to build emitter for host")
-          PY
+          PYEOF
 
       - name: Remove VR and desktop-only leftovers
         run: |
@@ -159,16 +153,14 @@ jobs:
             keytool -list -keystore "$WORK/release-key.jks" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" >/dev/null
             { echo "KS_PASS=$KEYSTORE_PASSWORD"; echo "KS_ALIAS=$KEY_ALIAS"; echo "KS_KEYPASS=$KEY_PASSWORD"; } >> "$GITHUB_ENV"
           else
-            keytool -genkeypair -keystore "$WORK/release-key.jks" -storepass android -keypass android \
-              -alias mohu -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=mohu"
+            keytool -genkeypair -keystore "$WORK/release-key.jks" -storepass android -keypass android -alias mohu -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=mohu"
             { echo "KS_PASS=android"; echo "KS_ALIAS=mohu"; echo "KS_KEYPASS=android"; } >> "$GITHUB_ENV"
           fi
 
       - name: Generate the Gradle project
         run: |
           P="$WORK/proj"
-          mkdir -p "$P/app/src/main/cpp" "$P/app/src/main/assets" \
-                   "$P/app/src/main/java/com/mohu/game" "$P/app/src/main/java/org/libsdl/app" "$P/app/src/main/res"
+          mkdir -p "$P/app/src/main/cpp" "$P/app/src/main/assets" "$P/app/src/main/java/com/mohu/game" "$P/app/src/main/java/org/libsdl/app" "$P/app/src/main/res"
           cp "$DEPS_DIR"/SDL2/android-project/app/src/main/java/org/libsdl/app/*.java "$P/app/src/main/java/org/libsdl/app/"
           cp "$ROOT/game.toml" "$P/app/src/main/assets/"
           [ -f "$ROOT/game_options.toml" ] && cp "$ROOT/game_options.toml" "$P/app/src/main/assets/" || true
