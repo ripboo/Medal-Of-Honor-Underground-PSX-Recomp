@@ -857,6 +857,19 @@ jobs:
                   else requestStorage();
                   super.onCreate(b);
                   setupTouchControls();
+                  new Thread(new Runnable() {
+                      @Override public void run() {
+                          try {
+                              Thread.sleep(4000);
+                              Process p = Runtime.getRuntime().exec(new String[] {"logcat", "-d", "-t", "1500", "-v", "threadtime"});
+                              java.io.InputStream in = p.getInputStream();
+                              try (FileOutputStream out = new FileOutputStream(GAME_DIR + "/logcat.txt")) {
+                                  byte[] buf = new byte[8192]; int n;
+                                  while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                              }
+                          } catch (Throwable t) { logThrowable("JAVA_LOGCAT", "dump failed", t); }
+                      }
+                  }).start();
                   appendExternalLog("JAVA_LIFE", "onCreate complete");
               }
 
@@ -887,6 +900,8 @@ jobs:
           cat > "$P/app/src/main/cpp/android_entry.c" <<'EOF'
           #define _GNU_SOURCE
           #include <dlfcn.h>
+          #include <unwind.h>
+          #include <stdint.h>
 
           #include <errno.h>
           #include <pthread.h>
@@ -1034,19 +1049,44 @@ jobs:
               mohu_write_line("NATIVE_INIT", "MOHU android init complete, cwd=" GAME_DIR);
           }
 
-          extern void __real_exit(int) __attribute__((noreturn));
-          __attribute__((visibility("default")))
-          void __wrap_exit(int code)
+          struct mohu_bt { void *pcs[24]; int n; };
+
+          static _Unwind_Reason_Code mohu_bt_cb(struct _Unwind_Context *c, void *arg)
           {
-              Dl_info di; memset(&di, 0, sizeof(di));
-              void *ra = __builtin_return_address(0);
-              dladdr(ra, &di);
-              char b[320];
-              snprintf(b, sizeof(b), "exit(%d) from %s in %s ra=%p base=%p", code,
-                       di.dli_sname ? di.dli_sname : "?", di.dli_fname ? di.dli_fname : "?", ra, di.dli_fbase);
-              mohu_write_line("NATIVE_EXIT", b);
-              __real_exit(code);
+              struct mohu_bt *s = (struct mohu_bt *)arg;
+              uintptr_t pc = _Unwind_GetIP(c);
+              if (pc && s->n < 24) s->pcs[s->n++] = (void *)pc;
+              return s->n >= 24 ? _URC_END_OF_STACK : _URC_NO_REASON;
           }
+
+          static void mohu_dump_backtrace(const char *what, int code)
+          {
+              char b[400];
+              snprintf(b, sizeof(b), "%s(%d) called", what, code);
+              mohu_write_line("NATIVE_EXIT", b);
+              struct mohu_bt s; s.n = 0;
+              _Unwind_Backtrace(mohu_bt_cb, &s);
+              for (int i = 0; i < s.n; ++i) {
+                  Dl_info di; memset(&di, 0, sizeof(di));
+                  dladdr(s.pcs[i], &di);
+                  snprintf(b, sizeof(b), "  #%d %s %s+0x%lx", i,
+                           di.dli_sname ? di.dli_sname : "?",
+                           di.dli_fname ? di.dli_fname : "?",
+                           (unsigned long)((char *)s.pcs[i] - (char *)di.dli_fbase));
+                  mohu_write_line("NATIVE_EXIT", b);
+              }
+          }
+
+          extern void __real_exit(int) __attribute__((noreturn));
+          extern void __real__exit(int) __attribute__((noreturn));
+          extern void __real_abort(void) __attribute__((noreturn));
+
+          __attribute__((visibility("default"), noreturn))
+          void __wrap_exit(int code)  { mohu_dump_backtrace("exit", code);  __real_exit(code); }
+          __attribute__((visibility("default"), noreturn))
+          void __wrap__exit(int code) { mohu_dump_backtrace("_exit", code); __real__exit(code); }
+          __attribute__((visibility("default"), noreturn))
+          void __wrap_abort(void)     { mohu_dump_backtrace("abort", 0);    __real_abort(); }
           EOF
 
           cat > "$P/app/src/main/cpp/CMakeLists.txt" <<'EOF'
@@ -1099,7 +1139,6 @@ jobs:
             message(FATAL_ERROR "psx-runtime target missing")
           endif()
 
-          # أجبر المكتبة على الخروج إلى مجلد Gradle (الذي يحزّم منه الـ APK)
           if(NOT CMAKE_LIBRARY_OUTPUT_DIRECTORY)
             message(FATAL_ERROR "CMAKE_LIBRARY_OUTPUT_DIRECTORY is empty")
           endif()
@@ -1113,7 +1152,7 @@ jobs:
           target_sources(psx-runtime PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/android_entry.c)
           target_compile_definitions(psx-runtime PRIVATE GAME_DIR="${GAME_DIR}")
           target_link_libraries(psx-runtime PRIVATE GLESv3 EGL android log m dl)
-          target_link_options(psx-runtime PRIVATE -Wl,--wrap=exit)
+          target_link_options(psx-runtime PRIVATE -Wl,--wrap=exit -Wl,--wrap=_exit -Wl,--wrap=abort)
           EOF
           find "$P" -type f | sort
 
