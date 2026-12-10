@@ -1095,25 +1095,24 @@ jobs:
 
           add_subdirectory(${ROOT} game-build)
 
-          set(_mohu_link_targets "")
-          if(TARGET psx-runtime)
-            list(APPEND _mohu_link_targets psx-runtime)
-            target_sources(psx-runtime PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/android_entry.c)
-            target_compile_definitions(psx-runtime PRIVATE GAME_DIR="${GAME_DIR}")
-            target_link_libraries(psx-runtime PRIVATE GLESv3 EGL android log m dl)
-          endif()
-
-          if(TARGET Medal_of_Honor_Underground_Recomp)
-            list(APPEND _mohu_link_targets Medal_of_Honor_Underground_Recomp)
-          endif()
-
-          if(TARGET Medal_of_Honor_Underground_Recompiled)
-            list(APPEND _mohu_link_targets Medal_of_Honor_Underground_Recompiled)
-          endif()
-
           if(NOT TARGET psx-runtime)
             message(FATAL_ERROR "psx-runtime target missing")
           endif()
+
+          # أجبر المكتبة على الخروج إلى مجلد Gradle (الذي يحزّم منه الـ APK)
+          if(NOT CMAKE_LIBRARY_OUTPUT_DIRECTORY)
+            message(FATAL_ERROR "CMAKE_LIBRARY_OUTPUT_DIRECTORY is empty")
+          endif()
+          set_target_properties(psx-runtime PROPERTIES
+            OUTPUT_NAME main
+            LIBRARY_OUTPUT_DIRECTORY         "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}"
+            RUNTIME_OUTPUT_DIRECTORY         "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}"
+            LIBRARY_OUTPUT_DIRECTORY_RELEASE "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}"
+            RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}")
+
+          target_sources(psx-runtime PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/android_entry.c)
+          target_compile_definitions(psx-runtime PRIVATE GAME_DIR="${GAME_DIR}")
+          target_link_libraries(psx-runtime PRIVATE GLESv3 EGL android log m dl)
           target_link_options(psx-runtime PRIVATE -Wl,--wrap=exit)
           EOF
           find "$P" -type f | sort
@@ -1122,6 +1121,13 @@ jobs:
         shell: bash
         working-directory: build/android/proj
         run: gradle assembleRelease -x lintVitalRelease --no-daemon --stacktrace 2>&1 | tee ../gradle.log
+
+      - name: Verify native libs inside the APK
+        if: always()
+        run: |
+          APK=$(ls build/android/proj/app/build/outputs/apk/release/*.apk | head -1)
+          unzip -l "$APK" | grep -E "lib/arm64-v8a" || echo "NO NATIVE LIBS IN APK"
+          find build/android/proj/app/.cxx -name "libmain.so" | head
 
       - name: Summary
         if: always()
