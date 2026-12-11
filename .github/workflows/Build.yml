@@ -1,4 +1,4 @@
-name: build-android
+Name: build-android
 
 on:
   workflow_dispatch:
@@ -400,7 +400,7 @@ jobs:
           print("Patched gpu_gl_renderer.c cleanly after GL headers and before functions")
           PYEOF
 
-      - name: Inject direct function trace logging across C/C++ files
+      - name: Inject safe trace logging across C/C++ files
         run: |
           python3 - <<'PYEOF'
           from pathlib import Path
@@ -454,22 +454,37 @@ jobs:
               lines.insert(insert_idx, '#include "mohu_diag_trace.h"\n')
               new_txt = "".join(lines)
 
+              # Avoid token-pasting collisions by using a distinct local wrapper name per file
+              wrapper_name = f"mohu_write_trace_{tp.stem}"
+              wrapper_def = (
+                  f'\nstatic void {wrapper_name}(const char *tag, const char *file, int line, const char *msg) {{\n'
+                  f'    mohu_trace_emit_point(tag, file, line, msg);\n'
+                  f'}}\n'
+              )
+              # Insert wrapper definition right after the include line
+              ins_lines = new_txt.splitlines(keepends=True)
+              for idx, l in enumerate(ins_lines):
+                  if '#include "mohu_diag_trace.h"' in l:
+                      ins_lines.insert(idx + 1, wrapper_def)
+                      break
+              new_txt = "".join(ins_lines)
+
               if tp.name == "launcher_imgui.cpp":
-                  new_txt = new_txt.replace("SDL_Init(", 'mohu_trace_emit_point("SDL_UI", __FILE__, __LINE__, "Calling SDL_Init"); SDL_Init(')
-                  new_txt = new_txt.replace("SDL_CreateWindow(", 'mohu_trace_emit_point("SDL_UI", __FILE__, __LINE__, "Calling SDL_CreateWindow"); SDL_CreateWindow(')
-                  new_txt = new_txt.replace("SDL_GL_CreateContext(", 'mohu_trace_emit_point("SDL_UI", __FILE__, __LINE__, "Calling SDL_GL_CreateContext"); SDL_GL_CreateContext(')
+                  new_txt = new_txt.replace("SDL_Init(", f'{wrapper_name}("SDL_UI", __FILE__, __LINE__, "Calling SDL_Init"); SDL_Init(')
+                  new_txt = new_txt.replace("SDL_CreateWindow(", f'{wrapper_name}("SDL_UI", __FILE__, __LINE__, "Calling SDL_CreateWindow"); SDL_CreateWindow(')
+                  new_txt = new_txt.replace("SDL_GL_CreateContext(", f'{wrapper_name}("SDL_UI", __FILE__, __LINE__, "Calling SDL_GL_CreateContext"); SDL_GL_CreateContext(')
               elif tp.name == "gpu_gl_renderer.c":
-                  new_txt = new_txt.replace("glLinkProgram(", 'mohu_trace_emit_point("GPU_GLES", __FILE__, __LINE__, "Calling glLinkProgram"); glLinkProgram(')
-                  new_txt = new_txt.replace("glUseProgram(", 'mohu_trace_emit_point("GPU_GLES", __FILE__, __LINE__, "Calling glUseProgram"); glUseProgram(')
-                  new_txt = new_txt.replace("glDrawElements(", 'mohu_trace_emit_point("GPU_GLES", __FILE__, __LINE__, "Calling glDrawElements"); glDrawElements(')
+                  new_txt = new_txt.replace("glLinkProgram(", f'{wrapper_name}("GPU_GLES", __FILE__, __LINE__, "Calling glLinkProgram"); glLinkProgram(')
+                  new_txt = new_txt.replace("glUseProgram(", f'{wrapper_name}("GPU_GLES", __FILE__, __LINE__, "Calling glUseProgram"); glUseProgram(')
+                  new_txt = new_txt.replace("glDrawElements(", f'{wrapper_name}("GPU_GLES", __FILE__, __LINE__, "Calling glDrawElements"); glDrawElements(')
               elif tp.name == "psx_fiber.c":
-                  new_txt = new_txt.replace("swapcontext(", 'mohu_trace_emit_point("FIBER", __FILE__, __LINE__, "Calling swapcontext"); swapcontext(')
-                  new_txt = new_txt.replace("makecontext(", 'mohu_trace_emit_point("FIBER", __FILE__, __LINE__, "Calling makecontext"); makecontext(')
+                  new_txt = new_txt.replace("swapcontext(", f'{wrapper_name}("FIBER", __FILE__, __LINE__, "Calling swapcontext"); swapcontext(')
+                  new_txt = new_txt.replace("makecontext(", f'{wrapper_name}("FIBER", __FILE__, __LINE__, "Calling makecontext"); makecontext(')
               elif tp.name == "slot_store.cpp":
-                  new_txt = new_txt.replace("uncompress2(", 'mohu_trace_emit_point("SAVE", __FILE__, __LINE__, "Calling uncompress2"); uncompress2(')
+                  new_txt = new_txt.replace("uncompress2(", f'{wrapper_name}("SAVE", __FILE__, __LINE__, "Calling uncompress2"); uncompress2(')
 
               tp.write_text(new_txt, encoding="utf-8")
-              print(f"Injected direct trace calls into {tp}")
+              print(f"Injected safe trace calls into {tp}")
           PYEOF
 
       - name: Remove VR and desktop-only leftovers
