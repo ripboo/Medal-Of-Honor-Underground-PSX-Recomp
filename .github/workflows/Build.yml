@@ -1,4 +1,4 @@
-name: build-android
+Name: build-android
 
 on:
   workflow_dispatch:
@@ -400,7 +400,7 @@ jobs:
           print("Patched gpu_gl_renderer.c cleanly after GL headers and before functions")
           PYEOF
 
-      - name: Inject deep engine & UI trace logging across C/C++ files
+      - name: Inject direct function trace logging across C/C++ files
         run: |
           python3 - <<'PYEOF'
           from pathlib import Path
@@ -413,68 +413,11 @@ jobs:
           #endif
 
           #if defined(__ANDROID__)
-          #include <android/log.h>
-          #include <errno.h>
-          #include <fcntl.h>
-          #include <pthread.h>
-          #include <stdarg.h>
-          #include <stdio.h>
-          #include <string.h>
-          #include <sys/stat.h>
-          #include <time.h>
-          #include <unistd.h>
-
-          #ifndef MOHU_TRACE_GAME_DIR
-          #define MOHU_TRACE_GAME_DIR "/storage/emulated/0/mohu"
-          #endif
-          #define MOHU_TRACE_FILE MOHU_TRACE_GAME_DIR "/engine_trace.txt"
-          #define MOHU_UNIFIED_LOG MOHU_TRACE_GAME_DIR "/last_log.txt"
-
-          static void mohu_diag_write_raw(const char *path, const char *text) {
-              mkdir(MOHU_TRACE_GAME_DIR, 0775);
-              int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0664);
-              if (fd >= 0) {
-                  size_t len = strlen(text);
-                  size_t off = 0;
-                  while (off < len) {
-                      ssize_t w = write(fd, text + off, len - off);
-                      if (w <= 0) break;
-                      off += (size_t)w;
-                  }
-                  fsync(fd);
-                  close(fd);
-              }
-          }
-
-          static void mohu_diag_log_fn(const char *tag, const char *file, int line, const char *fmt, ...) {
-              struct timespec ts;
-              clock_gettime(CLOCK_REALTIME, &ts);
-              struct tm tm_now;
-              localtime_r(&ts.tv_sec, &tm_now);
-              char time_buf[64];
-              snprintf(time_buf, sizeof(time_buf), "%04d-%02d-%02d %02d:%02d:%02d.%03ld",
-                       tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday,
-                       tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec, ts.tv_nsec / 1000000L);
-
-              char body[1024];
-              va_list args;
-              va_start(args, fmt);
-              vsnprintf(body, sizeof(body), fmt, args);
-              va_end(args);
-
-              char line_buf[1536];
-              snprintf(line_buf, sizeof(line_buf), "[%s] [tid=%lu] [%s] [%s:%d] %s\\n",
-                       time_buf, (unsigned long)pthread_self(), tag, file, line, body);
-
-              mohu_diag_write_raw(MOHU_TRACE_FILE, line_buf);
-              mohu_diag_write_raw(MOHU_UNIFIED_LOG, line_buf);
-              __android_log_print(ANDROID_LOG_INFO, "MOHU_ENG", "[%s] [%s:%d] %s", tag, file, line, body);
-          }
-
-          #define mohu_diag_log(tag, fmt, ...) \\
-              mohu_diag_log_fn((tag), __FILE__, __LINE__, (fmt), ##__VA_ARGS__)
+          void mohu_trace_emit_point(const char *tag, const char *file, int line, const char *msg);
           #else
-          #define mohu_diag_log(tag, fmt, ...) do { (void)0; } while (0)
+          static inline void mohu_trace_emit_point(const char *tag, const char *file, int line, const char *msg) {
+              (void)tag; (void)file; (void)line; (void)msg;
+          }
           #endif
 
           #ifdef __cplusplus
@@ -512,21 +455,21 @@ jobs:
               new_txt = "".join(lines)
 
               if tp.name == "launcher_imgui.cpp":
-                  new_txt = new_txt.replace("SDL_Init(", 'mohu_diag_log("SDL_UI", "Calling SDL_Init"); SDL_Init(')
-                  new_txt = new_txt.replace("SDL_CreateWindow(", 'mohu_diag_log("SDL_UI", "Calling SDL_CreateWindow"); SDL_CreateWindow(')
-                  new_txt = new_txt.replace("SDL_GL_CreateContext(", 'mohu_diag_log("SDL_UI", "Calling SDL_GL_CreateContext"); SDL_GL_CreateContext(')
+                  new_txt = new_txt.replace("SDL_Init(", 'mohu_trace_emit_point("SDL_UI", __FILE__, __LINE__, "Calling SDL_Init"); SDL_Init(')
+                  new_txt = new_txt.replace("SDL_CreateWindow(", 'mohu_trace_emit_point("SDL_UI", __FILE__, __LINE__, "Calling SDL_CreateWindow"); SDL_CreateWindow(')
+                  new_txt = new_txt.replace("SDL_GL_CreateContext(", 'mohu_trace_emit_point("SDL_UI", __FILE__, __LINE__, "Calling SDL_GL_CreateContext"); SDL_GL_CreateContext(')
               elif tp.name == "gpu_gl_renderer.c":
-                  new_txt = new_txt.replace("glLinkProgram(", 'mohu_diag_log("GPU_GLES", "Calling glLinkProgram"); glLinkProgram(')
-                  new_txt = new_txt.replace("glUseProgram(", 'mohu_diag_log("GPU_GLES", "Calling glUseProgram"); glUseProgram(')
-                  new_txt = new_txt.replace("glDrawElements(", 'mohu_diag_log("GPU_GLES", "Calling glDrawElements"); glDrawElements(')
+                  new_txt = new_txt.replace("glLinkProgram(", 'mohu_trace_emit_point("GPU_GLES", __FILE__, __LINE__, "Calling glLinkProgram"); glLinkProgram(')
+                  new_txt = new_txt.replace("glUseProgram(", 'mohu_trace_emit_point("GPU_GLES", __FILE__, __LINE__, "Calling glUseProgram"); glUseProgram(')
+                  new_txt = new_txt.replace("glDrawElements(", 'mohu_trace_emit_point("GPU_GLES", __FILE__, __LINE__, "Calling glDrawElements"); glDrawElements(')
               elif tp.name == "psx_fiber.c":
-                  new_txt = new_txt.replace("swapcontext(", 'mohu_diag_log("FIBER", "Calling swapcontext"); swapcontext(')
-                  new_txt = new_txt.replace("makecontext(", 'mohu_diag_log("FIBER", "Calling makecontext"); makecontext(')
+                  new_txt = new_txt.replace("swapcontext(", 'mohu_trace_emit_point("FIBER", __FILE__, __LINE__, "Calling swapcontext"); swapcontext(')
+                  new_txt = new_txt.replace("makecontext(", 'mohu_trace_emit_point("FIBER", __FILE__, __LINE__, "Calling makecontext"); makecontext(')
               elif tp.name == "slot_store.cpp":
-                  new_txt = new_txt.replace("uncompress2(", 'mohu_diag_log("SAVE", "Calling uncompress2"); uncompress2(')
+                  new_txt = new_txt.replace("uncompress2(", 'mohu_trace_emit_point("SAVE", __FILE__, __LINE__, "Calling uncompress2"); uncompress2(')
 
               tp.write_text(new_txt, encoding="utf-8")
-              print(f"Injected diagnostic trace into {tp}")
+              print(f"Injected direct trace calls into {tp}")
           PYEOF
 
       - name: Remove VR and desktop-only leftovers
@@ -1251,6 +1194,26 @@ jobs:
               mohu_append_file_raw(MOHU_ENGINE_TRACE_PATH, formatted);
               pthread_mutex_unlock(&g_log_mtx);
               __android_log_print(ANDROID_LOG_INFO, "MOHU_NATIVE", "[%s] %s", level, msg);
+          }
+
+          __attribute__((visibility("default")))
+          void mohu_trace_emit_point(const char *tag, const char *file, int line, const char *msg)
+          {
+              pthread_mutex_lock(&g_log_mtx);
+              char ts[64];
+              mohu_format_ts(ts, sizeof(ts));
+              char formatted[2048];
+              snprintf(formatted, sizeof(formatted), "[%s] [tid=%lu] [%s] [%s:%d] %s\n",
+                       ts, (unsigned long)pthread_self(),
+                       tag ? tag : "TRACE",
+                       file ? file : "?",
+                       line,
+                       msg ? msg : "");
+              mohu_append_file_raw(MOHU_ENGINE_TRACE_PATH, formatted);
+              mohu_append_file_raw(MOHU_LOG_PATH, formatted);
+              pthread_mutex_unlock(&g_log_mtx);
+              __android_log_print(ANDROID_LOG_INFO, "MOHU_ENG", "[%s] [%s:%d] %s",
+                                  tag ? tag : "TRACE", file ? file : "?", line, msg ? msg : "");
           }
 
           struct mohu_bt { void *pcs[32]; int n; };
