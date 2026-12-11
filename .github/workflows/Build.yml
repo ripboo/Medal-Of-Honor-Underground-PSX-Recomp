@@ -400,91 +400,140 @@ jobs:
           print("Patched gpu_gl_renderer.c cleanly after GL headers and before functions")
           PYEOF
 
-      - name: Inject safe trace logging across C/C++ files
+      - name: Instrument SDL3 logging and lifecycle events
         run: |
           python3 - <<'PYEOF'
           from pathlib import Path
+          import re
 
-          header_content = """#ifndef MOHU_DIAG_TRACE_H
-          #define MOHU_DIAG_TRACE_H
-
-          #ifdef __cplusplus
-          extern "C" {
-          #endif
-
-          #if defined(__ANDROID__)
-          void mohu_trace_emit_point(const char *tag, const char *file, int line, const char *msg);
-          #else
-          static inline void mohu_trace_emit_point(const char *tag, const char *file, int line, const char *msg) {
-              (void)tag; (void)file; (void)line; (void)msg;
-          }
-          #endif
-
-          #ifdef __cplusplus
-          }
-          #endif
-
-          #endif
-          """
-
-          trace_hdr = Path("mohu_diag_trace.h")
-          trace_hdr.write_text(header_content, encoding="utf-8")
-
-          targets = [
-              Path("psxrecomp/runtime/src/psx_fiber.c"),
-              Path("psxrecomp/runtime/src/dma.c"),
-              Path("psxrecomp/runtime/src/gpu_gl_renderer.c"),
-              Path("psxrecomp/runtime/src/host_session_nonce.c"),
-              Path("psxrecomp/external/shared-cores/recomp-persistence-core/src/slot_store.cpp"),
-              Path("recomp-ui/src/common/backends/imgui/launcher_imgui.cpp"),
+          root = Path(".")
+          candidates = [
+              p for p in root.rglob("*.c*")
+              if ("sdl" in p.name.lower() or "window" in p.name.lower() or "video" in p.name.lower() or "main" in p.name.lower() or "launcher" in p.name.lower())
+              and "/build/" not in p.as_posix()
           ]
 
-          for tp in targets:
-              if not tp.exists():
+          hook_code = r'''
+          #if defined(__ANDROID__) && defined(SDL_MAJOR_VERSION)
+          #include <android/log.h>
+          #include <stdio.h>
+          #include <string.h>
+          #include <time.h>
+
+          #ifndef MOHU_SDL_LOG_PATH
+          #define MOHU_SDL_LOG_PATH "/storage/emulated/0/mohu/last_log.txt"
+          #endif
+          #ifndef MOHU_SDL_FALLBACK_LOG
+          #define MOHU_SDL_FALLBACK_LOG "/data/data/com.mohu.game/files/last_log_fallback.txt"
+          #endif
+
+          static void mohu_sdl_write_file(const char *path, const char *formatted) {
+              FILE *f = fopen(path, "a");
+              if (!f) return;
+              fputs(formatted, f);
+              fflush(f);
+              fclose(f);
+          }
+
+          static void mohu_sdl_write(const char *tag, const char *msg) {
+              time_t now = time(NULL);
+              struct tm tm_now;
+              localtime_r(&now, &tm_now);
+              char ts[32];
+              strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm_now);
+              char formatted[2048];
+              snprintf(formatted, sizeof(formatted), "[%s] [%s] %s\n", ts, tag, msg ? msg : "(null)");
+              mohu_sdl_write_file(MOHU_SDL_LOG_PATH, formatted);
+              mohu_sdl_write_file(MOHU_SDL_FALLBACK_LOG, formatted);
+              __android_log_print(ANDROID_LOG_WARN, "MOHU_SDL3", "[%s] %s", tag, msg ? msg : "(null)");
+          }
+
+          static void SDLCALL mohu_sdl_log_cb(void *userdata, int category, SDL_LogPriority priority, const char *message) {
+              (void)userdata;
+              char buf[1024];
+              snprintf(buf, sizeof(buf), "cat=%d prio=%d msg=%s", category, (int)priority, message ? message : "");
+              mohu_sdl_write("SDL3_LOG", buf);
+          }
+
+          static void mohu_sdl_install_trace(void) {
+              static int installed = 0;
+              if (installed) return;
+              installed = 1;
+              SDL_SetLogPriorities(SDL_LOG_PRIORITY_VERBOSE);
+              SDL_SetLogOutputFunction(mohu_sdl_log_cb, NULL);
+              mohu_sdl_write("SDL3_TRACE", "Installed SDL3 verbose logger");
+          }
+
+          static void mohu_sdl_log_event(const SDL_Event *ev) {
+              if (!ev) return;
+              if (ev->type == SDL_EVENT_QUIT ||
+                  ev->type == SDL_EVENT_TERMINATING ||
+                  ev->type == SDL_EVENT_WINDOW_CLOSE_REQUESTED ||
+                  ev->type == SDL_EVENT_WINDOW_DESTROYED ||
+                  ev->type == SDL_EVENT_LOW_MEMORY ||
+                  ev->type == SDL_EVENT_DID_ENTER_BACKGROUND ||
+                  ev->type == SDL_EVENT_WILL_ENTER_BACKGROUND) {
+                  char buf[256];
+                  snprintf(buf, sizeof(buf), "Critical SDL3 event type=0x%x", (unsigned int)ev->type);
+                  mohu_sdl_write("SDL3_EVENT", buf);
+              }
+          }
+          #endif
+          '''
+
+          patched_count = 0
+          for p in candidates:
+              try:
+                  txt = p.read_text(encoding="utf-8", errors="ignore")
+              except Exception:
                   continue
-              txt = tp.read_text(encoding="utf-8")
-              if "mohu_diag_trace.h" in txt:
+              if "SDL_Init" not in txt and "SDL_PollEvent" not in txt:
+                  continue
+              if "mohu_sdl_install_trace" in txt:
                   continue
 
-              lines = txt.splitlines(keepends=True)
-              insert_idx = 0
-              for idx, l in enumerate(lines[:150]):
-                  if l.lstrip().startswith("#include"):
-                      insert_idx = idx + 1
-              lines.insert(insert_idx, '#include "mohu_diag_trace.h"\n')
-              new_txt = "".join(lines)
+              inc_match = re.search(r'(#include\s*[<"]SDL3/SDL\.h[>"])', txt)
+              if not inc_match:
+                  continue
 
-              # Avoid token-pasting collisions by using a distinct local wrapper name per file
-              wrapper_name = f"mohu_write_trace_{tp.stem}"
-              wrapper_def = (
-                  f'\nstatic void {wrapper_name}(const char *tag, const char *file, int line, const char *msg) {{\n'
-                  f'    mohu_trace_emit_point(tag, file, line, msg);\n'
-                  f'}}\n'
+              txt = txt.replace(inc_match.group(1), inc_match.group(1) + "\n" + hook_code, 1)
+
+              txt = re.sub(
+                  r'\bSDL_Init\s*\(',
+                  r'(mohu_sdl_install_trace(), mohu_sdl_write("SDL3_CALL", "SDL_Init called"), SDL_Init(',
+                  txt
               )
-              # Insert wrapper definition right after the include line
-              ins_lines = new_txt.splitlines(keepends=True)
-              for idx, l in enumerate(ins_lines):
-                  if '#include "mohu_diag_trace.h"' in l:
-                      ins_lines.insert(idx + 1, wrapper_def)
-                      break
-              new_txt = "".join(ins_lines)
+              txt = re.sub(
+                  r'\bSDL_CreateWindow\s*\(',
+                  r'(mohu_sdl_write("SDL3_CALL", "SDL_CreateWindow called"), SDL_CreateWindow(',
+                  txt
+              )
+              txt = re.sub(
+                  r'\bSDL_CreateRenderer\s*\(',
+                  r'(mohu_sdl_write("SDL3_CALL", "SDL_CreateRenderer called"), SDL_CreateRenderer(',
+                  txt
+              )
+              txt = re.sub(
+                  r'\bSDL_GL_CreateContext\s*\(',
+                  r'(mohu_sdl_write("SDL3_CALL", "SDL_GL_CreateContext called"), SDL_GL_CreateContext(',
+                  txt
+              )
+              txt = re.sub(
+                  r'\bSDL_Quit\s*\(\s*\)',
+                  r'(mohu_sdl_write("SDL3_CALL", "SDL_Quit called"), SDL_Quit())',
+                  txt
+              )
+              txt = re.sub(
+                  r'\bSDL_PollEvent\s*\(\s*([^)]+?)\s*\)',
+                  r'(SDL_PollEvent(\1) ? (mohu_sdl_log_event(\1), 1) : 0)',
+                  txt
+              )
 
-              if tp.name == "launcher_imgui.cpp":
-                  new_txt = new_txt.replace("SDL_Init(", f'{wrapper_name}("SDL_UI", __FILE__, __LINE__, "Calling SDL_Init"); SDL_Init(')
-                  new_txt = new_txt.replace("SDL_CreateWindow(", f'{wrapper_name}("SDL_UI", __FILE__, __LINE__, "Calling SDL_CreateWindow"); SDL_CreateWindow(')
-                  new_txt = new_txt.replace("SDL_GL_CreateContext(", f'{wrapper_name}("SDL_UI", __FILE__, __LINE__, "Calling SDL_GL_CreateContext"); SDL_GL_CreateContext(')
-              elif tp.name == "gpu_gl_renderer.c":
-                  new_txt = new_txt.replace("glLinkProgram(", f'{wrapper_name}("GPU_GLES", __FILE__, __LINE__, "Calling glLinkProgram"); glLinkProgram(')
-                  new_txt = new_txt.replace("glUseProgram(", f'{wrapper_name}("GPU_GLES", __FILE__, __LINE__, "Calling glUseProgram"); glUseProgram(')
-                  new_txt = new_txt.replace("glDrawElements(", f'{wrapper_name}("GPU_GLES", __FILE__, __LINE__, "Calling glDrawElements"); glDrawElements(')
-              elif tp.name == "psx_fiber.c":
-                  new_txt = new_txt.replace("swapcontext(", f'{wrapper_name}("FIBER", __FILE__, __LINE__, "Calling swapcontext"); swapcontext(')
-                  new_txt = new_txt.replace("makecontext(", f'{wrapper_name}("FIBER", __FILE__, __LINE__, "Calling makecontext"); makecontext(')
-              elif tp.name == "slot_store.cpp":
-                  new_txt = new_txt.replace("uncompress2(", f'{wrapper_name}("SAVE", __FILE__, __LINE__, "Calling uncompress2"); uncompress2(')
+              p.write_text(txt, encoding="utf-8")
+              patched_count += 1
+              print("Instrumented SDL3 in:", p)
 
-              tp.write_text(new_txt, encoding="utf-8")
-              print(f"Injected safe trace calls into {tp}")
+          print("Total SDL3 files instrumented:", patched_count)
           PYEOF
 
       - name: Remove VR and desktop-only leftovers
@@ -646,8 +695,6 @@ jobs:
           import android.os.Build;
           import android.os.Bundle;
           import android.os.Environment;
-          import android.os.Handler;
-          import android.os.Looper;
           import android.os.SystemClock;
           import android.provider.Settings;
           import android.util.Log;
@@ -676,152 +723,99 @@ jobs:
               private static final String TAG = "MOHU_JAVA";
               private static final String GAME_DIR = "/storage/emulated/0/mohu";
               private static final String LOG_FILE = GAME_DIR + "/last_log.txt";
-              private static final String LIVE_LOGCAT_FILE = GAME_DIR + "/live_logcat.txt";
-              private static final String WATCHDOG_FILE = GAME_DIR + "/watchdog_status.txt";
               private FrameLayout touchOverlay;
               private boolean controlsVisible = true;
               private Thread.UncaughtExceptionHandler previousHandler;
-              private volatile boolean logcatStreaming = false;
-              private volatile boolean watchdogRunning = false;
-              private volatile long lastUiHeartbeatMs = 0L;
-              private final Handler mainWatchHandler = new Handler(Looper.getMainLooper());
+              private volatile boolean logcatRunning = false;
+              private Process logcatProcess = null;
 
-              private synchronized void appendExternalLog(String tag, String message) {
-                  Log.i(TAG, "[" + tag + "] " + message);
+              private File getFallbackLogFile() {
+                  File base = getExternalFilesDir(null);
+                  if (base == null) {
+                      base = getFilesDir();
+                  }
+                  if (base != null && !base.exists()) {
+                      base.mkdirs();
+                  }
+                  return new File(base, "last_log_fallback.txt");
+              }
+
+              private void writeToSingleFile(File target, String line) {
+                  if (target == null) return;
                   try {
-                      File dir = new File(GAME_DIR);
-                      if (!dir.exists()) {
-                          dir.mkdirs();
+                      File parent = target.getParentFile();
+                      if (parent != null && !parent.exists()) {
+                          parent.mkdirs();
                       }
-                      String ts = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(new Date());
-                      String line = "[" + ts + "] [tid=" + Thread.currentThread().getId() + "] [" + tag + "] " + message + "\n";
-                      try (FileOutputStream out = new FileOutputStream(LOG_FILE, true)) {
+                      try (FileOutputStream out = new FileOutputStream(target, true)) {
                           out.write(line.getBytes(StandardCharsets.UTF_8));
                           out.flush();
                       }
                   } catch (Throwable t) {
-                      Log.e(TAG, "appendExternalLog failed: " + t.getMessage());
+                      Log.e(TAG, "Failed writing log to " + target.getAbsolutePath(), t);
                   }
               }
 
-              private void writeWatchdogSnapshot(String status) {
-                  try {
-                      File dir = new File(GAME_DIR);
-                      if (!dir.exists()) dir.mkdirs();
-                      String ts = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(new Date());
-                      long now = SystemClock.uptimeMillis();
-                      long uiDelta = (lastUiHeartbeatMs == 0L) ? -1L : (now - lastUiHeartbeatMs);
-                      String content = "timestamp=" + ts + "\n"
-                              + "status=" + status + "\n"
-                              + "uptime_ms=" + now + "\n"
-                              + "ui_heartbeat_age_ms=" + uiDelta + "\n"
-                              + "is_finishing=" + isFinishing() + "\n"
-                              + "is_destroyed=" + isDestroyed() + "\n";
-                      try (FileOutputStream out = new FileOutputStream(WATCHDOG_FILE, false)) {
-                          out.write(content.getBytes(StandardCharsets.UTF_8));
-                          out.flush();
-                      }
-                  } catch (Throwable ignored) { }
-              }
-
-              private void startLiveLogcatStream() {
-                  if (logcatStreaming) return;
-                  logcatStreaming = true;
-                  new Thread(new Runnable() {
-                      @Override
-                      public void run() {
-                          Process proc = null;
-                          try {
-                              File dir = new File(GAME_DIR);
-                              if (!dir.exists()) dir.mkdirs();
-                              try (FileOutputStream marker = new FileOutputStream(LIVE_LOGCAT_FILE, true)) {
-                                  String hdr = "\n=== NEW SESSION LOGCAT START (" + new Date() + ") ===\n";
-                                  marker.write(hdr.getBytes(StandardCharsets.UTF_8));
-                                  marker.flush();
-                              }
-                              proc = Runtime.getRuntime().exec(new String[] {"logcat", "-v", "threadtime", "*:I"});
-                              try (BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8));
-                                   FileOutputStream out = new FileOutputStream(LIVE_LOGCAT_FILE, true)) {
-                                  String line;
-                                  int count = 0;
-                                  while ((line = br.readLine()) != null) {
-                                      out.write((line + "\n").getBytes(StandardCharsets.UTF_8));
-                                      count++;
-                                      if (count % 10 == 0) {
-                                          out.flush();
-                                      }
-                                  }
-                                  out.flush();
-                              }
-                          } catch (Throwable t) {
-                              appendExternalLog("LOGCAT_STREAM_ERR", "Stream stopped/error: " + t);
-                          } finally {
-                              if (proc != null) {
-                                  try { proc.destroy(); } catch (Throwable ignored) { }
-                              }
-                              logcatStreaming = false;
-                          }
-                      }
-                  }, "MohuLogcatStreamer").start();
-              }
-
-              private void startHangWatchdog() {
-                  if (watchdogRunning) return;
-                  watchdogRunning = true;
-                  lastUiHeartbeatMs = SystemClock.uptimeMillis();
-                  mainWatchHandler.post(new Runnable() {
-                      @Override
-                      public void run() {
-                          lastUiHeartbeatMs = SystemClock.uptimeMillis();
-                          if (watchdogRunning) {
-                              mainWatchHandler.postDelayed(this, 500);
-                          }
-                      }
-                  });
-                  new Thread(new Runnable() {
-                      @Override
-                      public void run() {
-                          while (watchdogRunning) {
-                              try {
-                                  Thread.sleep(1000);
-                                  long now = SystemClock.uptimeMillis();
-                                  long age = now - lastUiHeartbeatMs;
-                                  writeWatchdogSnapshot("ALIVE ui_age_ms=" + age);
-                                  if (age > 2500) {
-                                      appendExternalLog("WATCHDOG_HANG", "Main UI thread stalled for " + age + " ms!");
-                                      dumpRecentLogcatTail("WATCHDOG_STALL");
-                                  }
-                              } catch (InterruptedException ie) {
-                                  break;
-                              } catch (Throwable t) {
-                                  appendExternalLog("WATCHDOG_ERR", t.toString());
-                              }
-                          }
-                      }
-                  }, "MohuHangWatchdog").start();
-              }
-
-              private void dumpRecentLogcatTail(String reason) {
-                  try {
-                      Process p = Runtime.getRuntime().exec(new String[] {"logcat", "-d", "-t", "300", "-v", "threadtime"});
-                      StringBuilder sb = new StringBuilder();
-                      try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
-                          String l;
-                          while ((l = br.readLine()) != null) {
-                              sb.append(l).append("\n");
-                          }
-                      }
-                      appendExternalLog("LOGCAT_DUMP_" + reason, "\n" + sb.toString());
-                  } catch (Throwable t) {
-                      appendExternalLog("LOGCAT_DUMP_ERR", t.toString());
-                  }
+              private synchronized void appendExternalLog(String tag, String message) {
+                  String ts = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(new Date());
+                  String line = "[" + ts + "] [" + tag + "] " + message + "\n";
+                  Log.i(TAG, "[" + tag + "] " + message);
+                  writeToSingleFile(new File(LOG_FILE), line);
+                  writeToSingleFile(getFallbackLogFile(), line);
               }
 
               private void logThrowable(String tag, String contextMsg, Throwable t) {
                   StringWriter sw = new StringWriter();
                   t.printStackTrace(new PrintWriter(sw));
                   appendExternalLog(tag, contextMsg + ": " + t + "\n" + sw.toString());
-                  dumpRecentLogcatTail(tag);
+              }
+
+              private void startContinuousLogcat() {
+                  if (logcatRunning) return;
+                  logcatRunning = true;
+                  new Thread(new Runnable() {
+                      @Override
+                      public void run() {
+                          appendExternalLog("JAVA_LOGCAT", "Starting continuous logcat stream");
+                          try {
+                              try {
+                                  Process clr = Runtime.getRuntime().exec(new String[] {"logcat", "-c"});
+                                  clr.waitFor();
+                              } catch (Throwable t) {
+                                  Log.w(TAG, "logcat -c failed", t);
+                              }
+
+                              logcatProcess = Runtime.getRuntime().exec(
+                                  new String[] {"logcat", "-v", "threadtime", "*:V"}
+                              );
+                              try (BufferedReader reader = new BufferedReader(
+                                      new InputStreamReader(logcatProcess.getInputStream(), StandardCharsets.UTF_8), 8192)) {
+                                  String line;
+                                  while (logcatRunning && (line = reader.readLine()) != null) {
+                                      String formatted = "[LOGCAT] " + line + "\n";
+                                      writeToSingleFile(new File(LOG_FILE), formatted);
+                                      writeToSingleFile(getFallbackLogFile(), formatted);
+                                  }
+                              }
+                          } catch (Throwable t) {
+                              logThrowable("JAVA_LOGCAT", "Continuous logcat reader error", t);
+                          } finally {
+                              appendExternalLog("JAVA_LOGCAT", "Continuous logcat stream stopped");
+                          }
+                      }
+                  }, "mohu-logcat-thread").start();
+              }
+
+              private void stopContinuousLogcat() {
+                  logcatRunning = false;
+                  if (logcatProcess != null) {
+                      try {
+                          logcatProcess.destroy();
+                      } catch (Throwable t) {
+                          Log.w(TAG, "Failed destroying logcat process", t);
+                      }
+                      logcatProcess = null;
+                  }
               }
 
               private void installCrashLogger() {
@@ -830,8 +824,8 @@ jobs:
                   Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
                       @Override
                       public void uncaughtException(Thread thread, Throwable throwable) {
-                          writeWatchdogSnapshot("JAVA_UNCAUGHT_EXCEPTION");
                           logThrowable("JAVA_CRASH", "Uncaught exception in thread '" + thread.getName() + "'", throwable);
+                          stopContinuousLogcat();
                           if (previousHandler != null) {
                               previousHandler.uncaughtException(thread, throwable);
                           }
@@ -1065,10 +1059,8 @@ jobs:
               @Override
               protected void onCreate(Bundle b) {
                   installCrashLogger();
-                  startLiveLogcatStream();
-                  startHangWatchdog();
-                  writeWatchdogSnapshot("ON_CREATE_START");
-                  appendExternalLog("JAVA_LIFE", "onCreate start, SDK_INT=" + Build.VERSION.SDK_INT);
+                  startContinuousLogcat();
+                  appendExternalLog("JAVA_LIFE", "onCreate start, SDK_INT=" + Build.VERSION.SDK_INT + ", device=" + Build.MODEL);
                   getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                   if (Build.VERSION.SDK_INT >= 28)
                       getWindow().getAttributes().layoutInDisplayCutoutMode =
@@ -1083,14 +1075,12 @@ jobs:
               @Override
               protected void onStart() {
                   super.onStart();
-                  writeWatchdogSnapshot("ON_START");
                   appendExternalLog("JAVA_LIFE", "onStart");
               }
 
               @Override
               protected void onResume() {
                   super.onResume();
-                  writeWatchdogSnapshot("ON_RESUME");
                   appendExternalLog("JAVA_LIFE", "onResume, hasStorage=" + hasStoragePermission());
                   if (hasStoragePermission()) {
                       seedConfig();
@@ -1100,26 +1090,33 @@ jobs:
 
               @Override
               protected void onPause() {
-                  writeWatchdogSnapshot("ON_PAUSE isFinishing=" + isFinishing());
-                  appendExternalLog("JAVA_LIFE", "onPause isFinishing=" + isFinishing());
-                  dumpRecentLogcatTail("ON_PAUSE");
+                  appendExternalLog("JAVA_LIFE", "onPause");
                   super.onPause();
               }
 
               @Override
               protected void onStop() {
-                  writeWatchdogSnapshot("ON_STOP isFinishing=" + isFinishing());
-                  appendExternalLog("JAVA_LIFE", "onStop isFinishing=" + isFinishing());
+                  appendExternalLog("JAVA_LIFE", "onStop");
                   super.onStop();
               }
 
               @Override
               protected void onDestroy() {
-                  writeWatchdogSnapshot("ON_DESTROY isFinishing=" + isFinishing());
-                  appendExternalLog("JAVA_LIFE", "onDestroy isFinishing=" + isFinishing());
-                  dumpRecentLogcatTail("ON_DESTROY");
-                  watchdogRunning = false;
+                  appendExternalLog("JAVA_LIFE", "onDestroy, isFinishing=" + isFinishing());
+                  stopContinuousLogcat();
                   super.onDestroy();
+              }
+
+              @Override
+              public void onLowMemory() {
+                  appendExternalLog("JAVA_MEM", "onLowMemory");
+                  super.onLowMemory();
+              }
+
+              @Override
+              public void onTrimMemory(int level) {
+                  appendExternalLog("JAVA_MEM", "onTrimMemory level=" + level);
+                  super.onTrimMemory(level);
               }
 
               @Override
@@ -1144,10 +1141,8 @@ jobs:
           #include <stdint.h>
 
           #include <errno.h>
-          #include <fcntl.h>
           #include <pthread.h>
           #include <signal.h>
-          #include <stdarg.h>
           #include <stdio.h>
           #include <stdlib.h>
           #include <string.h>
@@ -1162,114 +1157,72 @@ jobs:
           #endif
 
           #define MOHU_LOG_PATH GAME_DIR "/last_log.txt"
-          #define MOHU_ENGINE_TRACE_PATH GAME_DIR "/engine_trace.txt"
-          #define MOHU_CRASH_DUMP_PATH GAME_DIR "/crash_immediate.txt"
+          #define MOHU_FALLBACK_LOG "/data/data/com.mohu.game/files/last_log_fallback.txt"
 
           extern int main(int argc, char **argv);
+          extern const char *SDL_GetError(void) __attribute__((weak));
 
-          static pthread_mutex_t g_log_mtx = PTHREAD_MUTEX_INITIALIZER;
-
-          static void mohu_format_ts(char *out, size_t cap)
-          {
-              struct timespec ts;
-              clock_gettime(CLOCK_REALTIME, &ts);
-              struct tm tm_now;
-              localtime_r(&ts.tv_sec, &tm_now);
-              snprintf(out, cap, "%04d-%02d-%02d %02d:%02d:%02d.%03ld",
-                       tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday,
-                       tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec, ts.tv_nsec / 1000000L);
-          }
-
-          static void mohu_append_file_raw(const char *path, const char *line)
-          {
-              mkdir(GAME_DIR, 0775);
-              int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0664);
-              if (fd >= 0) {
-                  size_t len = strlen(line);
-                  size_t written = 0;
-                  while (written < len) {
-                      ssize_t w = write(fd, line + written, len - written);
-                      if (w <= 0) break;
-                      written += (size_t)w;
-                  }
-                  fsync(fd);
-                  close(fd);
-              }
-          }
-
-          static void mohu_write_line(const char *level, const char *msg)
-          {
-              pthread_mutex_lock(&g_log_mtx);
-              char ts[64];
-              mohu_format_ts(ts, sizeof(ts));
-              char formatted[2048];
-              snprintf(formatted, sizeof(formatted), "[%s] [tid=%lu] [%s] %s\n",
-                       ts, (unsigned long)pthread_self(), level, msg);
-              mohu_append_file_raw(MOHU_LOG_PATH, formatted);
-              mohu_append_file_raw(MOHU_ENGINE_TRACE_PATH, formatted);
-              pthread_mutex_unlock(&g_log_mtx);
-              __android_log_print(ANDROID_LOG_INFO, "MOHU_NATIVE", "[%s] %s", level, msg);
-          }
-
-          __attribute__((visibility("default")))
-          void mohu_trace_emit_point(const char *tag, const char *file, int line, const char *msg)
-          {
-              pthread_mutex_lock(&g_log_mtx);
-              char ts[64];
-              mohu_format_ts(ts, sizeof(ts));
-              char formatted[2048];
-              snprintf(formatted, sizeof(formatted), "[%s] [tid=%lu] [%s] [%s:%d] %s\n",
-                       ts, (unsigned long)pthread_self(),
-                       tag ? tag : "TRACE",
-                       file ? file : "?",
-                       line,
-                       msg ? msg : "");
-              mohu_append_file_raw(MOHU_ENGINE_TRACE_PATH, formatted);
-              mohu_append_file_raw(MOHU_LOG_PATH, formatted);
-              pthread_mutex_unlock(&g_log_mtx);
-              __android_log_print(ANDROID_LOG_INFO, "MOHU_ENG", "[%s] [%s:%d] %s",
-                                  tag ? tag : "TRACE", file ? file : "?", line, msg ? msg : "");
-          }
-
-          struct mohu_bt { void *pcs[32]; int n; };
+          struct mohu_bt { void *pcs[24]; int n; };
 
           static _Unwind_Reason_Code mohu_bt_cb(struct _Unwind_Context *c, void *arg)
           {
               struct mohu_bt *s = (struct mohu_bt *)arg;
               uintptr_t pc = _Unwind_GetIP(c);
-              if (pc && s->n < 32) s->pcs[s->n++] = (void *)pc;
-              return s->n >= 32 ? _URC_END_OF_STACK : _URC_NO_REASON;
+              if (pc && s->n < 24) s->pcs[s->n++] = (void *)pc;
+              return s->n >= 24 ? _URC_END_OF_STACK : _URC_NO_REASON;
           }
 
-          static void mohu_dump_backtrace_to_buffer(char *out, size_t cap, const char *what, int code)
+          static void mohu_write_to_path(const char *path, const char *formatted)
           {
-              char ts[64];
-              mohu_format_ts(ts, sizeof(ts));
-              int pos = snprintf(out, cap, "[%s] [tid=%lu] === %s(%d) ===\n",
-                                 ts, (unsigned long)pthread_self(), what, code);
-              struct mohu_bt s;
-              s.n = 0;
+              FILE *f = fopen(path, "a");
+              if (!f) return;
+              fputs(formatted, f);
+              fflush(f);
+              fclose(f);
+          }
+
+          static void mohu_write_line(const char *level, const char *msg)
+          {
+              mkdir(GAME_DIR, 0775);
+              mkdir("/data/data/com.mohu.game", 0775);
+              mkdir("/data/data/com.mohu.game/files", 0775);
+
+              time_t now = time(NULL);
+              struct tm tm_now;
+              localtime_r(&now, &tm_now);
+              char ts[32];
+              strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm_now);
+
+              char formatted[2048];
+              snprintf(formatted, sizeof(formatted), "[%s] [%s] %s\n", ts, level, msg ? msg : "");
+
+              mohu_write_to_path(MOHU_LOG_PATH, formatted);
+              mohu_write_to_path(MOHU_FALLBACK_LOG, formatted);
+              __android_log_print(ANDROID_LOG_INFO, "MOHU", "[%s] %s", level, msg ? msg : "");
+          }
+
+          static void mohu_dump_backtrace(const char *what, int code)
+          {
+              char b[400];
+              snprintf(b, sizeof(b), "%s(%d) called", what, code);
+              mohu_write_line("NATIVE_EXIT", b);
+              struct mohu_bt s; s.n = 0;
               _Unwind_Backtrace(mohu_bt_cb, &s);
-              for (int i = 0; i < s.n && pos < (int)cap - 128; ++i) {
-                  Dl_info di;
-                  memset(&di, 0, sizeof(di));
+              for (int i = 0; i < s.n; ++i) {
+                  Dl_info di; memset(&di, 0, sizeof(di));
                   dladdr(s.pcs[i], &di);
-                  unsigned long off = (di.dli_fbase)
-                      ? (unsigned long)((char *)s.pcs[i] - (char *)di.dli_fbase)
-                      : (unsigned long)s.pcs[i];
-                  pos += snprintf(out + pos, cap - (size_t)pos,
-                                  "  #%02d %s (%s+0x%lx) pc=%p\n",
-                                  i,
-                                  di.dli_sname ? di.dli_sname : "?",
-                                  di.dli_fname ? di.dli_fname : "?",
-                                  off,
-                                  s.pcs[i]);
+                  snprintf(b, sizeof(b), "  #%d %s %s+0x%lx", i,
+                           di.dli_sname ? di.dli_sname : "?",
+                           di.dli_fname ? di.dli_fname : "?",
+                           (unsigned long)((char *)s.pcs[i] - (char *)di.dli_fbase));
+                  mohu_write_line("NATIVE_EXIT", b);
               }
           }
 
           static void mohu_signal_handler(int sig, siginfo_t *info, void *ucontext)
           {
               (void)ucontext;
+              char buf[256];
               const char *sig_name = "UNKNOWN";
               switch (sig) {
                   case SIGSEGV: sig_name = "SIGSEGV"; break;
@@ -1279,38 +1232,15 @@ jobs:
                   case SIGFPE:  sig_name = "SIGFPE";  break;
                   default: break;
               }
-              char header[512];
-              snprintf(header, sizeof(header),
-                       "FATAL SIGNAL %d (%s) fault_addr=%p si_code=%d errno=%d",
-                       sig, sig_name, info ? info->si_addr : NULL, info ? info->si_code : 0, errno);
-
-              char bt_buf[4096];
-              mohu_dump_backtrace_to_buffer(bt_buf, sizeof(bt_buf), header, sig);
-
-              mohu_append_file_raw(MOHU_CRASH_DUMP_PATH, bt_buf);
-              mohu_append_file_raw(MOHU_LOG_PATH, bt_buf);
-              mohu_append_file_raw(MOHU_ENGINE_TRACE_PATH, bt_buf);
-              __android_log_print(ANDROID_LOG_ERROR, "MOHU_CRASH", "%s", bt_buf);
-
-              struct sigaction sa_def;
-              memset(&sa_def, 0, sizeof(sa_def));
-              sa_def.sa_handler = SIG_DFL;
-              sigemptyset(&sa_def.sa_mask);
-              sigaction(sig, &sa_def, NULL);
-              raise(sig);
+              snprintf(buf, sizeof(buf), "Fatal native signal %d (%s), fault_addr=%p, si_code=%d",
+                       sig, sig_name, info ? info->si_addr : NULL, info ? info->si_code : 0);
+              mohu_write_line("NATIVE_CRASH", buf);
+              mohu_dump_backtrace("signal", sig);
               _exit(128 + sig);
           }
 
           static void mohu_install_signal_handlers(void)
           {
-              static uint8_t alt_stack_mem[65536];
-              stack_t ss;
-              memset(&ss, 0, sizeof(ss));
-              ss.ss_sp = alt_stack_mem;
-              ss.ss_size = sizeof(alt_stack_mem);
-              ss.ss_flags = 0;
-              sigaltstack(&ss, NULL);
-
               struct sigaction sa;
               memset(&sa, 0, sizeof(sa));
               sa.sa_sigaction = mohu_signal_handler;
@@ -1337,8 +1267,10 @@ jobs:
 
               int rc = main(argc, argv);
 
-              char rc_buf[128];
-              snprintf(rc_buf, sizeof(rc_buf), "Engine entry main() returned code: %d", rc);
+              const char *sdl_err = SDL_GetError ? SDL_GetError() : "";
+              char rc_buf[512];
+              snprintf(rc_buf, sizeof(rc_buf), "Engine entry main() returned code: %d | SDL_GetError: %s",
+                       rc, (sdl_err && sdl_err[0]) ? sdl_err : "(none)");
               mohu_write_line("NATIVE_ENGINE", rc_buf);
               return NULL;
           }
@@ -1401,34 +1333,11 @@ jobs:
           extern void __real_abort(void) __attribute__((noreturn));
 
           __attribute__((visibility("default"), noreturn))
-          void __wrap_exit(int code)
-          {
-              char bt[4096];
-              mohu_dump_backtrace_to_buffer(bt, sizeof(bt), "exit", code);
-              mohu_append_file_raw(MOHU_CRASH_DUMP_PATH, bt);
-              mohu_write_line("NATIVE_EXIT", bt);
-              __real_exit(code);
-          }
-
+          void __wrap_exit(int code)  { mohu_dump_backtrace("exit", code);  __real_exit(code); }
           __attribute__((visibility("default"), noreturn))
-          void __wrap__exit(int code)
-          {
-              char bt[4096];
-              mohu_dump_backtrace_to_buffer(bt, sizeof(bt), "_exit", code);
-              mohu_append_file_raw(MOHU_CRASH_DUMP_PATH, bt);
-              mohu_write_line("NATIVE_EXIT", bt);
-              __real__exit(code);
-          }
-
+          void __wrap__exit(int code) { mohu_dump_backtrace("_exit", code); __real__exit(code); }
           __attribute__((visibility("default"), noreturn))
-          void __wrap_abort(void)
-          {
-              char bt[4096];
-              mohu_dump_backtrace_to_buffer(bt, sizeof(bt), "abort", 0);
-              mohu_append_file_raw(MOHU_CRASH_DUMP_PATH, bt);
-              mohu_write_line("NATIVE_EXIT", bt);
-              __real_abort();
-          }
+          void __wrap_abort(void)     { mohu_dump_backtrace("abort", 0);    __real_abort(); }
           EOF
 
           cat > "$P/app/src/main/cpp/CMakeLists.txt" <<'EOF'
@@ -1436,8 +1345,8 @@ jobs:
           project(mohu_android LANGUAGES C CXX)
 
           set(CMAKE_POSITION_INDEPENDENT_CODE ON)
-          set(CMAKE_C_FLAGS_RELEASE   "-O1 -g1 -fno-omit-frame-pointer")
-          set(CMAKE_CXX_FLAGS_RELEASE "-O1 -g1 -fno-omit-frame-pointer")
+          set(CMAKE_C_FLAGS_RELEASE   "-O1 -g0")
+          set(CMAKE_CXX_FLAGS_RELEASE "-O1 -g0")
           if(NOT CMAKE_BUILD_TYPE)
             set(CMAKE_BUILD_TYPE Release)
           endif()
@@ -1474,7 +1383,6 @@ jobs:
           endfunction()
 
           add_compile_definitions(__ANDROID__ PSX_ANDROID=1 MOHU_NO_VR=1 MOHU_OFFLINE_ONLY=1)
-          include_directories(BEFORE "${ROOT}")
 
           add_subdirectory(${ROOT} game-build)
 
@@ -1522,12 +1430,7 @@ jobs:
             echo '```'
             echo "### Game folder"
             echo "Put 'Medal of Honor - Underground/' (cue + bin) in: $GAME_DIR"
-            echo "Logs generated at runtime in $GAME_DIR:"
-            echo "- last_log.txt (combined Java + native log)"
-            echo "- engine_trace.txt (detailed C/C++ engine & UI trace)"
-            echo "- crash_immediate.txt (stack trace on crash/exit/abort)"
-            echo "- live_logcat.txt (continuous logcat stream)"
-            echo "- watchdog_status.txt (UI thread heartbeat & stall detector)"
+            echo "game.toml is copied there on first launch. Log: $GAME_DIR/last_log.txt"
           } >> "$GITHUB_STEP_SUMMARY" || true
 
       - uses: actions/upload-artifact@v4
