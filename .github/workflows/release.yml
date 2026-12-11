@@ -561,6 +561,7 @@ jobs:
           import android.os.Environment;
           import android.os.SystemClock;
           import android.provider.Settings;
+          import android.util.Log;
           import android.view.Gravity;
           import android.view.KeyEvent;
           import android.view.MotionEvent;
@@ -583,6 +584,7 @@ jobs:
           public class MainActivity extends NativeActivity {
               private static final String GAME_DIR = "/storage/emulated/0/mohu";
               private static final String LOG_FILE = GAME_DIR + "/last_log.txt";
+              private static final String JAVA_TAG = "MOHU_JAVA";
               private FrameLayout touchOverlay;
               private boolean controlsVisible = true;
               private Thread.UncaughtExceptionHandler previousHandler;
@@ -599,13 +601,17 @@ jobs:
                           out.write(line.getBytes(StandardCharsets.UTF_8));
                           out.flush();
                       }
-                  } catch (Throwable ignored) { }
+                  } catch (Throwable logErr) {
+                      Log.e(JAVA_TAG, "Failed writing to " + LOG_FILE + ": " + logErr.getMessage());
+                  }
               }
 
               private void logThrowable(String tag, String contextMsg, Throwable t) {
                   StringWriter sw = new StringWriter();
                   t.printStackTrace(new PrintWriter(sw));
-                  appendExternalLog(tag, contextMsg + ": " + t + "\n" + sw.toString());
+                  String details = contextMsg + ": " + t + "\n" + sw.toString();
+                  Log.e(JAVA_TAG, details);
+                  appendExternalLog(tag, details);
               }
 
               private void installCrashLogger() {
@@ -651,7 +657,9 @@ jobs:
               private void seedConfig() {
                   File dir = new File(GAME_DIR);
                   if (!dir.mkdirs() && !dir.isDirectory()) {
-                      appendExternalLog("JAVA_FS", "Failed to create GAME_DIR: " + GAME_DIR);
+                      String msg = "Failed to create GAME_DIR: " + GAME_DIR;
+                      Log.e(JAVA_TAG, msg);
+                      appendExternalLog("JAVA_FS", msg);
                       return;
                   }
                   for (String n : new String[] {"game.toml", "game_options.toml"}) {
@@ -705,15 +713,19 @@ jobs:
                   btn.setOnTouchListener(new View.OnTouchListener() {
                       @Override
                       public boolean onTouch(View v, MotionEvent event) {
-                          int action = event.getActionMasked();
-                          if (action == MotionEvent.ACTION_DOWN) {
-                              v.setAlpha(0.65f);
-                              sendKeyDirect(keyCode, true);
-                              return true;
-                          } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-                              v.setAlpha(1.0f);
-                              sendKeyDirect(keyCode, false);
-                              return true;
+                          try {
+                              int action = event.getActionMasked();
+                              if (action == MotionEvent.ACTION_DOWN) {
+                                  v.setAlpha(0.65f);
+                                  sendKeyDirect(keyCode, true);
+                                  return true;
+                              } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                                  v.setAlpha(1.0f);
+                                  sendKeyDirect(keyCode, false);
+                                  return true;
+                              }
+                          } catch (Throwable t) {
+                              logThrowable("JAVA_INPUT", "Touch handler failed for keyCode=" + keyCode, t);
                           }
                           return false;
                       }
@@ -727,146 +739,164 @@ jobs:
               }
 
               private void setupTouchControls() {
-                  if (touchOverlay != null) return;
-                  float density = getResources().getDisplayMetrics().density;
-                  int padMargin = Math.round(18 * density);
+                  try {
+                      if (touchOverlay != null) return;
+                      float density = getResources().getDisplayMetrics().density;
+                      int padMargin = Math.round(18 * density);
 
-                  touchOverlay = new FrameLayout(this);
-                  touchOverlay.setLayoutParams(new FrameLayout.LayoutParams(
-                          ViewGroup.LayoutParams.MATCH_PARENT,
-                          ViewGroup.LayoutParams.MATCH_PARENT));
+                      touchOverlay = new FrameLayout(this);
+                      touchOverlay.setLayoutParams(new FrameLayout.LayoutParams(
+                              ViewGroup.LayoutParams.MATCH_PARENT,
+                              ViewGroup.LayoutParams.MATCH_PARENT));
 
-                  // Left D-Pad (Up / Down / Left / Right)
-                  LinearLayout dpadContainer = new LinearLayout(this);
-                  dpadContainer.setOrientation(LinearLayout.VERTICAL);
-                  dpadContainer.setGravity(Gravity.CENTER);
-                  FrameLayout.LayoutParams dpadLp = new FrameLayout.LayoutParams(
-                          ViewGroup.LayoutParams.WRAP_CONTENT,
-                          ViewGroup.LayoutParams.WRAP_CONTENT,
-                          Gravity.BOTTOM | Gravity.START);
-                  dpadLp.setMargins(padMargin, padMargin, padMargin, padMargin);
-                  dpadContainer.setLayoutParams(dpadLp);
+                      // Left D-Pad (Up / Down / Left / Right)
+                      LinearLayout dpadContainer = new LinearLayout(this);
+                      dpadContainer.setOrientation(LinearLayout.VERTICAL);
+                      dpadContainer.setGravity(Gravity.CENTER);
+                      FrameLayout.LayoutParams dpadLp = new FrameLayout.LayoutParams(
+                              ViewGroup.LayoutParams.WRAP_CONTENT,
+                              ViewGroup.LayoutParams.WRAP_CONTENT,
+                              Gravity.BOTTOM | Gravity.START);
+                      dpadLp.setMargins(padMargin, padMargin, padMargin, padMargin);
+                      dpadContainer.setLayoutParams(dpadLp);
 
-                  LinearLayout topRow = new LinearLayout(this);
-                  topRow.setGravity(Gravity.CENTER);
-                  topRow.addView(makeTouchButton("▲", KeyEvent.KEYCODE_DPAD_UP, 52));
+                      LinearLayout topRow = new LinearLayout(this);
+                      topRow.setGravity(Gravity.CENTER);
+                      topRow.addView(makeTouchButton("▲", KeyEvent.KEYCODE_DPAD_UP, 52));
 
-                  LinearLayout midRow = new LinearLayout(this);
-                  midRow.setGravity(Gravity.CENTER);
-                  midRow.addView(makeTouchButton("◀", KeyEvent.KEYCODE_DPAD_LEFT, 52));
-                  midRow.addView(makeTouchButton("▶", KeyEvent.KEYCODE_DPAD_RIGHT, 52));
+                      LinearLayout midRow = new LinearLayout(this);
+                      midRow.setGravity(Gravity.CENTER);
+                      midRow.addView(makeTouchButton("◀", KeyEvent.KEYCODE_DPAD_LEFT, 52));
+                      midRow.addView(makeTouchButton("▶", KeyEvent.KEYCODE_DPAD_RIGHT, 52));
 
-                  LinearLayout botRow = new LinearLayout(this);
-                  botRow.setGravity(Gravity.CENTER);
-                  botRow.addView(makeTouchButton("▼", KeyEvent.KEYCODE_DPAD_DOWN, 52));
+                      LinearLayout botRow = new LinearLayout(this);
+                      botRow.setGravity(Gravity.CENTER);
+                      botRow.addView(makeTouchButton("▼", KeyEvent.KEYCODE_DPAD_DOWN, 52));
 
-                  dpadContainer.addView(topRow);
-                  dpadContainer.addView(midRow);
-                  dpadContainer.addView(botRow);
+                      dpadContainer.addView(topRow);
+                      dpadContainer.addView(midRow);
+                      dpadContainer.addView(botRow);
 
-                  // Right Action Buttons (Fire/X, Action/Circle, Jump/Triangle, Reload/Square)
-                  LinearLayout actionsContainer = new LinearLayout(this);
-                  actionsContainer.setOrientation(LinearLayout.VERTICAL);
-                  actionsContainer.setGravity(Gravity.CENTER);
-                  FrameLayout.LayoutParams actLp = new FrameLayout.LayoutParams(
-                          ViewGroup.LayoutParams.WRAP_CONTENT,
-                          ViewGroup.LayoutParams.WRAP_CONTENT,
-                          Gravity.BOTTOM | Gravity.END);
-                  actLp.setMargins(padMargin, padMargin, padMargin, padMargin);
-                  actionsContainer.setLayoutParams(actLp);
+                      // Right Action Buttons (Fire/X, Action/Circle, Jump/Triangle, Reload/Square)
+                      LinearLayout actionsContainer = new LinearLayout(this);
+                      actionsContainer.setOrientation(LinearLayout.VERTICAL);
+                      actionsContainer.setGravity(Gravity.CENTER);
+                      FrameLayout.LayoutParams actLp = new FrameLayout.LayoutParams(
+                              ViewGroup.LayoutParams.WRAP_CONTENT,
+                              ViewGroup.LayoutParams.WRAP_CONTENT,
+                              Gravity.BOTTOM | Gravity.END);
+                      actLp.setMargins(padMargin, padMargin, padMargin, padMargin);
+                      actionsContainer.setLayoutParams(actLp);
 
-                  LinearLayout row1 = new LinearLayout(this);
-                  row1.setGravity(Gravity.CENTER);
-                  row1.addView(makeTouchButton("△", KeyEvent.KEYCODE_BUTTON_Y, 54));
-                  row1.addView(makeTouchButton("○", KeyEvent.KEYCODE_BUTTON_B, 54));
+                      LinearLayout row1 = new LinearLayout(this);
+                      row1.setGravity(Gravity.CENTER);
+                      row1.addView(makeTouchButton("△", KeyEvent.KEYCODE_BUTTON_Y, 54));
+                      row1.addView(makeTouchButton("○", KeyEvent.KEYCODE_BUTTON_B, 54));
 
-                  LinearLayout row2 = new LinearLayout(this);
-                  row2.setGravity(Gravity.CENTER);
-                  row2.addView(makeTouchButton("□", KeyEvent.KEYCODE_BUTTON_X, 54));
-                  row2.addView(makeTouchButton("✕", KeyEvent.KEYCODE_BUTTON_A, 54));
+                      LinearLayout row2 = new LinearLayout(this);
+                      row2.setGravity(Gravity.CENTER);
+                      row2.addView(makeTouchButton("□", KeyEvent.KEYCODE_BUTTON_X, 54));
+                      row2.addView(makeTouchButton("✕", KeyEvent.KEYCODE_BUTTON_A, 54));
 
-                  actionsContainer.addView(row1);
-                  actionsContainer.addView(row2);
+                      actionsContainer.addView(row1);
+                      actionsContainer.addView(row2);
 
-                  // Top bar (Start, Select, Hide/Show HUD)
-                  LinearLayout topBar = new LinearLayout(this);
-                  topBar.setOrientation(LinearLayout.HORIZONTAL);
-                  topBar.setGravity(Gravity.CENTER);
-                  FrameLayout.LayoutParams topLp = new FrameLayout.LayoutParams(
-                          ViewGroup.LayoutParams.WRAP_CONTENT,
-                          ViewGroup.LayoutParams.WRAP_CONTENT,
-                          Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-                  topLp.setMargins(0, Math.round(10 * density), 0, 0);
-                  topBar.setLayoutParams(topLp);
+                      // Top bar (Start, Select, Hide/Show HUD)
+                      LinearLayout topBar = new LinearLayout(this);
+                      topBar.setOrientation(LinearLayout.HORIZONTAL);
+                      topBar.setGravity(Gravity.CENTER);
+                      FrameLayout.LayoutParams topLp = new FrameLayout.LayoutParams(
+                              ViewGroup.LayoutParams.WRAP_CONTENT,
+                              ViewGroup.LayoutParams.WRAP_CONTENT,
+                              Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+                      topLp.setMargins(0, Math.round(10 * density), 0, 0);
+                      topBar.setLayoutParams(topLp);
 
-                  topBar.addView(makeTouchButton("SEL", KeyEvent.KEYCODE_BUTTON_SELECT, 42));
-                  topBar.addView(makeTouchButton("STRT", KeyEvent.KEYCODE_BUTTON_START, 42));
+                      topBar.addView(makeTouchButton("SEL", KeyEvent.KEYCODE_BUTTON_SELECT, 42));
+                      topBar.addView(makeTouchButton("STRT", KeyEvent.KEYCODE_BUTTON_START, 42));
 
-                  Button toggleBtn = new Button(this);
-                  toggleBtn.setText("HUD");
-                  toggleBtn.setTextColor(Color.WHITE);
-                  toggleBtn.setTextSize(10f);
-                  GradientDrawable tBg = new GradientDrawable();
-                  tBg.setShape(GradientDrawable.OVAL);
-                  tBg.setColor(Color.argb(120, 70, 70, 70));
-                  toggleBtn.setBackground(tBg);
-                  int tPx = Math.round(42 * density);
-                  LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(tPx, tPx);
-                  int tMar = Math.round(6 * density);
-                  tLp.setMargins(tMar, tMar, tMar, tMar);
-                  toggleBtn.setLayoutParams(tLp);
-                  toggleBtn.setOnClickListener(new View.OnClickListener() {
-                      @Override
-                      public void onClick(View v) {
-                          controlsVisible = !controlsVisible;
-                          int vis = controlsVisible ? View.VISIBLE : View.INVISIBLE;
-                          dpadContainer.setVisibility(vis);
-                          actionsContainer.setVisibility(vis);
-                      }
-                  });
-                  topBar.addView(toggleBtn);
+                      Button toggleBtn = new Button(this);
+                      toggleBtn.setText("HUD");
+                      toggleBtn.setTextColor(Color.WHITE);
+                      toggleBtn.setTextSize(10f);
+                      GradientDrawable tBg = new GradientDrawable();
+                      tBg.setShape(GradientDrawable.OVAL);
+                      tBg.setColor(Color.argb(120, 70, 70, 70));
+                      toggleBtn.setBackground(tBg);
+                      int tPx = Math.round(42 * density);
+                      LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(tPx, tPx);
+                      int tMar = Math.round(6 * density);
+                      tLp.setMargins(tMar, tMar, tMar, tMar);
+                      toggleBtn.setLayoutParams(tLp);
+                      toggleBtn.setOnClickListener(new View.OnClickListener() {
+                          @Override
+                          public void onClick(View v) {
+                              controlsVisible = !controlsVisible;
+                              int vis = controlsVisible ? View.VISIBLE : View.INVISIBLE;
+                              dpadContainer.setVisibility(vis);
+                              actionsContainer.setVisibility(vis);
+                          }
+                      });
+                      topBar.addView(toggleBtn);
 
-                  touchOverlay.addView(dpadContainer);
-                  touchOverlay.addView(actionsContainer);
-                  touchOverlay.addView(topBar);
+                      touchOverlay.addView(dpadContainer);
+                      touchOverlay.addView(actionsContainer);
+                      touchOverlay.addView(topBar);
 
-                  addContentView(touchOverlay, new FrameLayout.LayoutParams(
-                          ViewGroup.LayoutParams.MATCH_PARENT,
-                          ViewGroup.LayoutParams.MATCH_PARENT));
+                      addContentView(touchOverlay, new FrameLayout.LayoutParams(
+                              ViewGroup.LayoutParams.MATCH_PARENT,
+                              ViewGroup.LayoutParams.MATCH_PARENT));
+                  } catch (Throwable t) {
+                      logThrowable("JAVA_UI", "setupTouchControls failed", t);
+                  }
               }
 
               @Override
               protected void onCreate(Bundle b) {
                   installCrashLogger();
                   appendExternalLog("JAVA_LIFE", "onCreate start, SDK_INT=" + Build.VERSION.SDK_INT);
-                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                  if (Build.VERSION.SDK_INT >= 28)
-                      getWindow().getAttributes().layoutInDisplayCutoutMode =
-                          WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
-                  if (hasStoragePermission()) seedConfig();
-                  else requestStorage();
-                  super.onCreate(b);
-                  setupTouchControls();
-                  appendExternalLog("JAVA_LIFE", "onCreate complete");
+                  try {
+                      getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                      if (Build.VERSION.SDK_INT >= 28)
+                          getWindow().getAttributes().layoutInDisplayCutoutMode =
+                              WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                      if (hasStoragePermission()) seedConfig();
+                      else requestStorage();
+                      super.onCreate(b);
+                      setupTouchControls();
+                      appendExternalLog("JAVA_LIFE", "onCreate complete");
+                  } catch (Throwable t) {
+                      logThrowable("JAVA_CRASH", "Exception in onCreate", t);
+                      throw t;
+                  }
               }
 
               @Override
               protected void onResume() {
-                  super.onResume();
-                  appendExternalLog("JAVA_LIFE", "onResume, hasStorage=" + hasStoragePermission());
-                  if (hasStoragePermission()) {
-                      seedConfig();
+                  try {
+                      super.onResume();
+                      appendExternalLog("JAVA_LIFE", "onResume, hasStorage=" + hasStoragePermission());
+                      if (hasStoragePermission()) {
+                          seedConfig();
+                      }
+                  } catch (Throwable t) {
+                      logThrowable("JAVA_CRASH", "Exception in onResume", t);
+                      throw t;
                   }
               }
 
               @Override
               public void onWindowFocusChanged(boolean hasFocus) {
-                  super.onWindowFocusChanged(hasFocus);
-                  if (hasFocus)
-                      getWindow().getDecorView().setSystemUiVisibility(
-                          View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-                          | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                          | View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+                  try {
+                      super.onWindowFocusChanged(hasFocus);
+                      if (hasFocus)
+                          getWindow().getDecorView().setSystemUiVisibility(
+                              View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                              | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                              | View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+                  } catch (Throwable t) {
+                      logThrowable("JAVA_UI", "Exception in onWindowFocusChanged", t);
+                  }
               }
           }
           EOF
@@ -887,13 +917,16 @@ jobs:
           #endif
 
           #define MOHU_LOG_PATH GAME_DIR "/last_log.txt"
+          #define MOHU_ALT_STACK_SIZE (64 * 1024)
+
+          static uint8_t mohu_alt_stack_mem[MOHU_ALT_STACK_SIZE];
 
           static void mohu_write_line(const char *level, const char *msg)
           {
               mkdir(GAME_DIR, 0775);
               FILE *f = fopen(MOHU_LOG_PATH, "a");
               if (!f) {
-                  __android_log_print(ANDROID_LOG_ERROR, "MOHU", "[%s] %s (log open err: %s)",
+                  __android_log_print(ANDROID_LOG_ERROR, "MOHU_NATIVE", "[%s] %s (log open err: %s)",
                                       level, msg, strerror(errno));
                   return;
               }
@@ -905,13 +938,17 @@ jobs:
               fprintf(f, "[%s] [%s] %s\n", ts, level, msg);
               fflush(f);
               fclose(f);
-              __android_log_print(ANDROID_LOG_INFO, "MOHU", "[%s] %s", level, msg);
+              if (strcmp(level, "NATIVE_CRASH") == 0 || strcmp(level, "NATIVE_ERR") == 0) {
+                  __android_log_print(ANDROID_LOG_ERROR, "MOHU_NATIVE", "[%s] %s", level, msg);
+              } else {
+                  __android_log_print(ANDROID_LOG_INFO, "MOHU_NATIVE", "[%s] %s", level, msg);
+              }
           }
 
           static void mohu_signal_handler(int sig, siginfo_t *info, void *ucontext)
           {
               (void)ucontext;
-              char buf[256];
+              char buf[320];
               const char *sig_name = "UNKNOWN";
               switch (sig) {
                   case SIGSEGV: sig_name = "SIGSEGV"; break;
@@ -919,22 +956,31 @@ jobs:
                   case SIGBUS:  sig_name = "SIGBUS";  break;
                   case SIGILL:  sig_name = "SIGILL";  break;
                   case SIGFPE:  sig_name = "SIGFPE";  break;
+                  case SIGTRAP: sig_name = "SIGTRAP"; break;
                   default: break;
               }
-              snprintf(buf, sizeof(buf), "Fatal native signal %d (%s), fault_addr=%p, si_code=%d",
-                       sig, sig_name, info ? info->si_addr : NULL, info ? info->si_code : 0);
+              snprintf(buf, sizeof(buf), "Fatal native signal %d (%s), fault_addr=%p, si_code=%d, errno=%d (%s)",
+                       sig, sig_name, info ? info->si_addr : NULL, info ? info->si_code : 0,
+                       errno, strerror(errno));
               mohu_write_line("NATIVE_CRASH", buf);
               _exit(128 + sig);
           }
 
           static void mohu_install_signal_handlers(void)
           {
+              stack_t ss;
+              memset(&ss, 0, sizeof(ss));
+              ss.ss_sp = mohu_alt_stack_mem;
+              ss.ss_size = sizeof(mohu_alt_stack_mem);
+              ss.ss_flags = 0;
+              sigaltstack(&ss, NULL);
+
               struct sigaction sa;
               memset(&sa, 0, sizeof(sa));
               sa.sa_sigaction = mohu_signal_handler;
               sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
               sigemptyset(&sa.sa_mask);
-              const int signals[] = { SIGSEGV, SIGABRT, SIGBUS, SIGILL, SIGFPE };
+              const int signals[] = { SIGSEGV, SIGABRT, SIGBUS, SIGILL, SIGFPE, SIGTRAP };
               for (size_t i = 0; i < sizeof(signals) / sizeof(signals[0]); ++i) {
                   sigaction(signals[i], &sa, NULL);
               }
@@ -958,7 +1004,7 @@ jobs:
                   mohu_write_line("NATIVE_ERR", err_buf);
               }
               if (!freopen(MOHU_LOG_PATH, "a", stderr)) {
-                  __android_log_print(ANDROID_LOG_ERROR, "MOHU", "freopen(%s) failed: %s",
+                  __android_log_print(ANDROID_LOG_ERROR, "MOHU_NATIVE", "freopen(%s) failed: %s",
                                       MOHU_LOG_PATH, strerror(errno));
               } else {
                   setvbuf(stderr, NULL, _IONBF, 0);
@@ -1045,21 +1091,99 @@ jobs:
       - name: Build the APK
         shell: bash
         working-directory: build/android/proj
-        run: gradle assembleRelease -x lintVitalRelease --no-daemon --stacktrace 2>&1 | tee ../gradle.log
+        run: |
+          set -o pipefail
+          gradle assembleRelease -x lintVitalRelease --no-daemon --stacktrace 2>&1 | tee ../gradle.log
 
       - name: Summary
         if: always()
         shell: bash
         run: |
-          {
-            echo "### Errors"
-            echo '```'
-            grep -E "error:|CMake Error|undefined (reference|symbol)|What went wrong|Execution failed|FAILED|fatal error" -A3 build/android/gradle.log 2>/dev/null | sed "s#$GITHUB_WORKSPACE/##g" | head -80
-            echo '```'
-            echo "### Game folder"
-            echo "Put 'Medal of Honor - Underground/' (cue + bin) in: $GAME_DIR"
-            echo "game.toml is copied there on first launch. Log: $GAME_DIR/last_log.txt"
-          } >> "$GITHUB_STEP_SUMMARY" || true
+          python3 - <<'PYEOF'
+          import re
+          from pathlib import Path
+
+          workspace = Path("${{ github.workspace }}")
+          log_path = workspace / "build/android/gradle.log"
+          out_path = workspace / "build/android/errors-summary.txt"
+          summary_path = Path("${{ github.STEP_SUMMARY }}")
+
+          c_pattern = re.compile(
+              r"(\.c|\.cc|\.cpp|\.cxx|\.h|\.hpp):\d+:\d+:\s+(fatal error|error):",
+              re.IGNORECASE,
+          )
+          java_pattern = re.compile(
+              r"(\.java):\d+:\s+error:|> Task .* FAILED|e:\s+file://.*\.java:\d+:\d+:",
+              re.IGNORECASE,
+          )
+          cmake_link_pattern = re.compile(
+              r"CMake Error|undefined reference to|ld\.lld:\s*error:|ninja:\s*build stopped|What went wrong|Execution failed for task",
+              re.IGNORECASE,
+          )
+
+          c_matches = []
+          java_matches = []
+          other_matches = []
+
+          if log_path.exists():
+              lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+              ws_prefix = str(workspace) + "/"
+              for idx, line in enumerate(lines):
+                  clean = line.replace(ws_prefix, "")
+                  start = max(0, idx - 1)
+                  end = min(len(lines), idx + 5)
+                  snippet = "\n".join(lines[start:end]).replace(ws_prefix, "")
+                  if c_pattern.search(clean):
+                      c_matches.append(snippet)
+                  elif java_pattern.search(clean):
+                      java_matches.append(snippet)
+                  elif cmake_link_pattern.search(clean):
+                      other_matches.append(snippet)
+
+          def dedup_join(items, limit=25):
+              seen = set()
+              unique = []
+              for item in items:
+                  if item not in seen:
+                      seen.add(item)
+                      unique.append(item)
+              if not unique:
+                  return "No errors matched."
+              if len(unique) > limit:
+                  unique = unique[:limit] + [f"... ({len(seen) - limit} more occurrences in gradle.log)"]
+              return "\n---\n".join(unique)
+
+          c_text = dedup_join(c_matches)
+          java_text = dedup_join(java_matches)
+          other_text = dedup_join(other_matches)
+
+          full_report = (
+              "=== C / C++ ERRORS ===\n" + c_text + "\n\n"
+              "=== JAVA / GRADLE ERRORS ===\n" + java_text + "\n\n"
+              "=== CMAKE / LINKER / BUILD ERRORS ===\n" + other_text + "\n"
+          )
+          out_path.write_text(full_report, encoding="utf-8")
+
+          md = [
+              "### C / C++ Errors",
+              "```",
+              c_text[:12000],
+              "```",
+              "### Java / Gradle Errors",
+              "```",
+              java_text[:12000],
+              "```",
+              "### CMake / Linker / Build Errors",
+              "```",
+              other_text[:12000],
+              "```",
+              "### Game folder",
+              f"Put 'Medal of Honor - Underground/' (cue + bin) in: `${{ env.GAME_DIR }}`",
+              f"game.toml is copied there on first launch. Log: `${{ env.GAME_DIR }}/last_log.txt`",
+          ]
+          with summary_path.open("a", encoding="utf-8") as sf:
+              sf.write("\n".join(md) + "\n")
+          PYEOF
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -1068,4 +1192,5 @@ jobs:
           path: |
             build/android/proj/app/build/outputs/apk/release/*.apk
             build/android/gradle.log
+            build/android/errors-summary.txt
           if-no-files-found: warn
