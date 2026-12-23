@@ -342,12 +342,26 @@ jobs:
           grep -q '64L\*1024\*1024' $APP/java/org/libsdl/app/SDLActivity.java || echo "::warning::SDL thread stack not patched"
 
           LIB=$(find build-android -name libmain.so | head -1)
+          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "=== libmain.so sections (before strip) ==="
+          "$TC/llvm-size" -A "$LIB" | head -n 30 || true
+
           cp "$LIB" /tmp/sdl-out/lib/libSDL3.so $APP/jniLibs/$ABI/
           cp "$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" $APP/jniLibs/$ABI/
 
-          NM="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+          echo "=== jniLibs sizes (before strip) ==="
+          ls -lh "$APP/jniLibs/$ABI/"*.so
+
+          "$TC/llvm-strip" --strip-unneeded \
+            "$APP/jniLibs/$ABI/libmain.so" \
+            "$APP/jniLibs/$ABI/libSDL3.so"
+
+          echo "=== jniLibs sizes (after strip) ==="
+          ls -lh "$APP/jniLibs/$ABI/"*.so
+
+          NM="$TC/llvm-nm"
           ENTRY=main
-          if $NM -D --defined-only "$LIB" | grep -qw SDL_main; then ENTRY=SDL_main; fi
+          if $NM -D --defined-only "$APP/jniLibs/$ABI/libmain.so" | grep -qw SDL_main; then ENTRY=SDL_main; fi
           echo "package com.mohu.recomp; final class Entry { static final String MAIN = \"$ENTRY\"; }" > $J/Entry.java
 
           cp game.toml game_options.toml $APP/assets/game/
@@ -355,6 +369,9 @@ jobs:
           cp psxrecomp/bios/openbios.bin psxrecomp/bios/OpenBIOS.LICENSE $APP/assets/game/bios/
           M=$(find build-android -type d -name mods -path '*mods' -exec test -d '{}/bundled' \; -print | head -1)
           if [ -n "$M" ]; then cp -r "$M" $APP/assets/game/; fi
+
+          echo "=== assets sizes ==="
+          du -sh "$APP/assets/game/"* 2>/dev/null || true
 
           cat > $J/Pad.java <<'EOF'
           package com.mohu.recomp;
@@ -592,11 +609,18 @@ jobs:
                   sourceCompatibility JavaVersion.VERSION_17
                   targetCompatibility JavaVersion.VERSION_17
               }
+              packaging {
+                  jniLibs {
+                      useLegacyPackaging = true
+                  }
+              }
           }
           EOF
 
       - name: Assemble APK
-        run: gradle -p apk assembleDebug --no-daemon
+        run: |
+          gradle -p apk assembleDebug --no-daemon
+          ls -lh apk/app/build/outputs/apk/debug/*.apk
 
       - uses: actions/upload-artifact@v4
         with:
