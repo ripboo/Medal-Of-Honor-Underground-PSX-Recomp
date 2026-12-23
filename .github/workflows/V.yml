@@ -131,22 +131,41 @@ jobs:
           assert old in s, "runtime.cmake changed: add_executable not found"
           p.write_text(s.replace(old, "add_library(${target} SHARED\n        ${PSXRECOMP_RUNTIME_SOURCES}", 1))
 
+          clean_gl = """include_guard(GLOBAL)
+
+          function(recomp_resolve_gl out_var)
+              if(WIN32)
+                  set(${out_var} opengl32 PARENT_SCOPE)
+                  return()
+              endif()
+
+              if(ANDROID)
+                  set(${out_var} GLESv3 PARENT_SCOPE)
+                  return()
+              endif()
+
+              find_package(OpenGL REQUIRED)
+
+              if(TARGET OpenGL::GL)
+                  set(${out_var} OpenGL::GL PARENT_SCOPE)
+              elseif(TARGET OpenGL::OpenGL)
+                  set(${out_var} OpenGL::OpenGL PARENT_SCOPE)
+              elseif(OPENGL_gl_LIBRARY)
+                  set(${out_var} "${OPENGL_gl_LIBRARY}" PARENT_SCOPE)
+              elseif(OPENGL_opengl_LIBRARY)
+                  set(${out_var} "${OPENGL_opengl_LIBRARY}" PARENT_SCOPE)
+              else()
+                  message(FATAL_ERROR "recomp-ui: no usable GL library resolved.")
+              endif()
+          endfunction()
+          """
+
           for gl_cmake in [
               Path('recomp-ui/cmake/recomp_gl.cmake'),
               Path('psxrecomp/recomp-ui/cmake/recomp_gl.cmake'),
           ]:
               if gl_cmake.exists():
-                  txt = gl_cmake.read_text()
-                  target = "find_package(OpenGL REQUIRED)"
-                  replacement = (
-                      "if(ANDROID)\n"
-                      "        set(${out_var} GLESv3 PARENT_SCOPE)\n"
-                      "        return()\n"
-                      "    endif()\n\n"
-                      "    find_package(OpenGL REQUIRED)"
-                  )
-                  if "if(ANDROID)" not in txt and target in txt:
-                      gl_cmake.write_text(txt.replace(target, replacement, 1))
+                  gl_cmake.write_text(clean_gl)
           EOF
 
           cat >> CMakeLists.txt <<'EOF'
