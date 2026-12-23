@@ -123,12 +123,30 @@ jobs:
           EOF
 
           python3 - <<'EOF'
-          p = 'psxrecomp/runtime/runtime.cmake'
-          s = open(p).read()
+          from pathlib import Path
+
+          p = Path('psxrecomp/runtime/runtime.cmake')
+          s = p.read_text()
           old = "add_executable(${target}\n        ${PSXRECOMP_RUNTIME_SOURCES}"
           assert old in s, "runtime.cmake changed: add_executable not found"
-          s = s.replace(old, "add_library(${target} SHARED\n        ${PSXRECOMP_RUNTIME_SOURCES}")
-          open(p, 'w').write(s)
+          p.write_text(s.replace(old, "add_library(${target} SHARED\n        ${PSXRECOMP_RUNTIME_SOURCES}", 1))
+
+          for gl_cmake in [
+              Path('recomp-ui/cmake/recomp_gl.cmake'),
+              Path('psxrecomp/recomp-ui/cmake/recomp_gl.cmake'),
+          ]:
+              if gl_cmake.exists():
+                  txt = gl_cmake.read_text()
+                  target = "find_package(OpenGL REQUIRED)"
+                  replacement = (
+                      "if(ANDROID)\n"
+                      "        set(${out_var} GLESv3 PARENT_SCOPE)\n"
+                      "        return()\n"
+                      "    endif()\n\n"
+                      "    find_package(OpenGL REQUIRED)"
+                  )
+                  if "if(ANDROID)" not in txt and target in txt:
+                      gl_cmake.write_text(txt.replace(target, replacement, 1))
           EOF
 
           cat >> CMakeLists.txt <<'EOF'
@@ -136,7 +154,7 @@ jobs:
           if(ANDROID)
               target_sources(psx-runtime PRIVATE android/android_pad.c)
               set_target_properties(psx-runtime PROPERTIES OUTPUT_NAME main)
-              target_link_libraries(psx-runtime PRIVATE log android)
+              target_link_libraries(psx-runtime PRIVATE log android GLESv3)
               set_property(SOURCE "${PSXRECOMP_ROOT}/runtime/src/psx_fiber.c" APPEND_STRING PROPERTY
                   COMPILE_FLAGS " -include ${CMAKE_CURRENT_SOURCE_DIR}/android/ucontext_compat.h")
           endif()
