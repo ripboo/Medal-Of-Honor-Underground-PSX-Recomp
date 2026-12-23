@@ -1,0 +1,436 @@
+name: Android APK
+on: workflow_dispatch
+
+env:
+  NDK_VER: 27.2.12479018
+  API: 26
+  ABI: arm64-v8a
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.10.2' }
+
+      - name: Tools
+        run: |
+          sudo apt-get update && sudo apt-get install -y ninja-build
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VER" "platforms;android-35"
+          echo "NDK=$ANDROID_HOME/ndk/$NDK_VER" >> "$GITHUB_ENV"
+
+      - name: Generate OpenBIOS C on the host
+        run: |
+          mkdir -p /tmp/hostbios
+          cat > /tmp/hostbios/CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.20)
+          project(hostbios C CXX)
+          set(PSXRECOMP_BIOS_STEM_PRIMARY OpenBIOS)
+          set(RECOMP_SHARED_CORE_ROOT "${PSXRECOMP_ROOT}/external/shared-cores")
+          include("${PSXRECOMP_ROOT}/cmake/GenerateOpenBios.cmake")
+          psxrecomp_generate_bios(OpenBIOS "${OUT}")
+          EOF
+          cmake -S /tmp/hostbios -B /tmp/hostbios/b -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DPSXRECOMP_ROOT="$PWD/psxrecomp" -DOUT=/tmp/biosgen
+
+      - name: Build SDL3 for Android
+        run: |
+          URL=$(awk '$1=="SDL3"{print $4}' psxrecomp/third_party/deps.manifest)
+          mkdir -p /tmp/sdl && curl -L --http1.1 --retry 5 "$URL" -o /tmp/sdl.tar.gz
+          tar -xf /tmp/sdl.tar.gz -C /tmp/sdl --strip-components=1
+          cmake -S /tmp/sdl -B /tmp/sdl-build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=$ABI -DANDROID_PLATFORM=android-$API -DANDROID_STL=c++_shared \
+            -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON -DCMAKE_BUILD_TYPE=Release \
+            -DSDL_SHARED=ON -DSDL_STATIC=OFF -DCMAKE_INSTALL_PREFIX=/tmp/sdl-out
+          cmake --build /tmp/sdl-build && cmake --install /tmp/sdl-build
+
+      - name: Build libucontext (bionic has no getcontext)
+        run: |
+          git clone --depth 1 --branch libucontext-1.3.2 https://github.com/kaniini/libucontext /tmp/uc
+          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          make -C /tmp/uc ARCH=aarch64 FREESTANDING=yes \
+            CC="$TC/aarch64-linux-android$API-clang" AR="$TC/llvm-ar" libucontext.a
+
+      - name: Patch project for Android
+        run: |
+          mkdir -p android
+          cat > android/ucontext_compat.h <<'EOF'
+          #pragma once
+          #include <ucontext.h>
+          int getcontext(ucontext_t *);
+          int setcontext(const ucontext_t *);
+          int swapcontext(ucontext_t *, const ucontext_t *);
+          void makecontext(ucontext_t *, void (*)(), int, ...);
+          EOF
+
+          cat > android/android_pad.c <<'EOF'
+          #include <jni.h>
+          #include <unistd.h>
+          #include <SDL3/SDL.h>
+
+          static SDL_Joystick *pad;
+
+          static int ensure_pad(void) {
+              if (pad) return 1;
+              if (!SDL_WasInit(SDL_INIT_GAMEPAD)) return 0;
+              SDL_VirtualJoystickDesc d;
+              SDL_INIT_INTERFACE(&d);
+              d.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+              d.naxes = SDL_GAMEPAD_AXIS_COUNT;
+              d.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+              d.name = "Touch Pad";
+              SDL_JoystickID id = SDL_AttachVirtualJoystick(&d);
+              if (!id) return 0;
+              pad = SDL_OpenJoystick(id);
+              if (!pad) return 0;
+              SDL_SetJoystickVirtualAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, -32768);
+              SDL_SetJoystickVirtualAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, -32768);
+              return 1;
+          }
+
+          JNIEXPORT void JNICALL
+          Java_com_mohu_recomp_Pad_button(JNIEnv *e, jclass c, jint b, jboolean down) {
+              if (ensure_pad()) SDL_SetJoystickVirtualButton(pad, b, down);
+          }
+
+          JNIEXPORT void JNICALL
+          Java_com_mohu_recomp_Pad_axis(JNIEnv *e, jclass c, jint a, jint v) {
+              if (ensure_pad()) SDL_SetJoystickVirtualAxis(pad, a, (Sint16)v);
+          }
+
+          JNIEXPORT void JNICALL
+          Java_com_mohu_recomp_Pad_chdir(JNIEnv *e, jclass c, jstring s) {
+              const char *p = (*e)->GetStringUTFChars(e, s, 0);
+              chdir(p);
+              (*e)->ReleaseStringUTFChars(e, s, p);
+          }
+          EOF
+
+          python3 - <<'EOF'
+          p = 'psxrecomp/runtime/runtime.cmake'
+          s = open(p).read()
+          old = "add_executable(${target}\n        ${PSXRECOMP_RUNTIME_SOURCES}"
+          assert old in s, "runtime.cmake changed: add_executable not found"
+          s = s.replace(old, "add_library(${target} SHARED\n        ${PSXRECOMP_RUNTIME_SOURCES}")
+          open(p, 'w').write(s)
+          EOF
+
+          cat >> CMakeLists.txt <<'EOF'
+
+          if(ANDROID)
+              target_sources(psx-runtime PRIVATE android/android_pad.c)
+              set_target_properties(psx-runtime PROPERTIES OUTPUT_NAME main)
+              target_link_libraries(psx-runtime PRIVATE log android)
+              set_property(SOURCE "${PSXRECOMP_ROOT}/runtime/src/psx_fiber.c" APPEND_STRING PROPERTY
+                  COMPILE_FLAGS " -include ${CMAKE_CURRENT_SOURCE_DIR}/android/ucontext_compat.h")
+          endif()
+          EOF
+
+      - name: Build native library
+        run: |
+          set -o pipefail
+          cmake -S . -B build-android -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=$ABI -DANDROID_PLATFORM=android-$API -DANDROID_STL=c++_shared \
+            -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=OFF -DPSX_RECOMP_UI=OFF -DPSX_REWIND=OFF \
+            -DPSX_DEBUG_TOOLS=OFF -DPSX_OPENXR=OFF -DPSX_STATIC_RUNTIME=OFF \
+            -DSDL3_DIR=/tmp/sdl-out/lib/cmake/SDL3 \
+            -DPSXRECOMP_BIOS_STEMS=OpenBIOS -DPSXRECOMP_BIOS_GENERATED_DIR=/tmp/biosgen \
+            -DPSX_HAVE_GETCONTEXT=0 -DPSX_UCONTEXT_LIBRARY=/tmp/uc/libucontext.a \
+            -DGLSLC_EXE="$NDK/shader-tools/linux-x86_64/glslc" \
+            2>&1 | tee configure.log
+          cmake --build build-android --target psx-runtime -- -k 0 2>&1 | tee build.log
+
+      - name: Create Android app
+        run: |
+          APP=apk/app/src/main
+          J=$APP/java/com/mohu/recomp
+          mkdir -p $J $APP/jniLibs/$ABI $APP/assets/game/bios
+          cp -r /tmp/sdl/android-project/app/src/main/java/org $APP/java/
+          # Recompiled game code needs a much deeper stack than Android's default.
+          sed -i 's/new Thread(new SDLMain(), "SDLThread")/new Thread(null, new SDLMain(), "SDLThread", 64L*1024*1024)/' \
+            $APP/java/org/libsdl/app/SDLActivity.java
+          grep -q '64L\*1024\*1024' $APP/java/org/libsdl/app/SDLActivity.java || echo "::warning::SDL thread stack not patched"
+
+          LIB=$(find build-android -name libmain.so | head -1)
+          cp "$LIB" /tmp/sdl-out/lib/libSDL3.so $APP/jniLibs/$ABI/
+          cp "$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" $APP/jniLibs/$ABI/
+
+          NM="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+          ENTRY=main
+          if $NM -D --defined-only "$LIB" | grep -qw SDL_main; then ENTRY=SDL_main; fi
+          echo "package com.mohu.recomp; final class Entry { static final String MAIN = \"$ENTRY\"; }" > $J/Entry.java
+
+          cp game.toml game_options.toml $APP/assets/game/
+          sed -i 's/^renderer = .*/renderer = "vulkan"/' $APP/assets/game/game.toml
+          cp psxrecomp/bios/openbios.bin psxrecomp/bios/OpenBIOS.LICENSE $APP/assets/game/bios/
+          M=$(find build-android -type d -name mods -path '*mods' -exec test -d '{}/bundled' \; -print | head -1)
+          if [ -n "$M" ]; then cp -r "$M" $APP/assets/game/; fi
+
+          cat > $J/Pad.java <<'EOF'
+          package com.mohu.recomp;
+          final class Pad {
+              static native void button(int b, boolean down);
+              static native void axis(int a, int v);
+              static native void chdir(String dir);
+          }
+          EOF
+
+          cat > $J/MainActivity.java <<'EOF'
+          package com.mohu.recomp;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.Settings;
+          import android.view.Gravity;
+          import android.widget.*;
+          import java.io.*;
+
+          public class MainActivity extends Activity {
+              static File dir() {
+                  return new File(Environment.getExternalStorageDirectory(), "MOHU");
+              }
+
+              static String findCue() {
+                  File[] files = dir().listFiles();
+                  if (files != null)
+                      for (File f : files)
+                          if (f.getName().toLowerCase().endsWith(".cue")) return f.getAbsolutePath();
+                  return null;
+              }
+
+              private TextView text;
+
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  LinearLayout l = new LinearLayout(this);
+                  l.setOrientation(LinearLayout.VERTICAL);
+                  l.setGravity(Gravity.CENTER);
+                  text = new TextView(this);
+                  text.setGravity(Gravity.CENTER);
+                  Button go = new Button(this);
+                  go.setText("تشغيل");
+                  go.setOnClickListener(v -> start());
+                  l.addView(text);
+                  l.addView(go);
+                  setContentView(l);
+              }
+
+              @Override protected void onResume() {
+                  super.onResume();
+                  text.setText("ضع ملفي CUE و BIN في المجلد:\n" + dir());
+                  if (allowed()) prepare();
+              }
+
+              private boolean allowed() {
+                  if (Build.VERSION.SDK_INT >= 30) return Environment.isExternalStorageManager();
+                  return checkSelfPermission("android.permission.WRITE_EXTERNAL_STORAGE") == 0;
+              }
+
+              private void prepare() {
+                  new File(dir(), "saves").mkdirs();
+                  try { copy("game"); }
+                  catch (IOException e) { text.setText(e.toString()); }
+              }
+
+              private void start() {
+                  if (!allowed()) {
+                      if (Build.VERSION.SDK_INT >= 30)
+                          startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                              Uri.parse("package:" + getPackageName())));
+                      else
+                          requestPermissions(new String[]{"android.permission.WRITE_EXTERNAL_STORAGE"}, 1);
+                      return;
+                  }
+                  prepare();
+                  if (findCue() == null) {
+                      Toast.makeText(this, "لم أجد ملف CUE", Toast.LENGTH_LONG).show();
+                      return;
+                  }
+                  startActivity(new Intent(this, GameActivity.class));
+              }
+
+              // Copies bundled files without overwriting the player's edits.
+              private void copy(String path) throws IOException {
+                  String[] kids = getAssets().list(path);
+                  File out = new File(dir(), path.substring(4));
+                  if (kids != null && kids.length > 0) {
+                      out.mkdirs();
+                      for (String k : kids) copy(path + "/" + k);
+                  } else if (!out.exists()) {
+                      try (InputStream in = getAssets().open(path);
+                           OutputStream o = new FileOutputStream(out)) {
+                          byte[] buf = new byte[65536];
+                          for (int n; (n = in.read(buf)) > 0; ) o.write(buf, 0, n);
+                      }
+                  }
+              }
+          }
+          EOF
+
+          cat > $J/GameActivity.java <<'EOF'
+          package com.mohu.recomp;
+
+          import android.os.Bundle;
+          import android.view.ViewGroup;
+          import org.libsdl.app.SDLActivity;
+
+          public class GameActivity extends SDLActivity {
+              @Override protected String[] getLibraries() { return new String[]{"SDL3", "main"}; }
+              @Override protected String getMainFunction() { return Entry.MAIN; }
+
+              @Override protected String[] getArguments() {
+                  String d = MainActivity.dir().getAbsolutePath();
+                  return new String[]{
+                      "--game", d + "/game.toml",
+                      "--disc", MainActivity.findCue(),
+                      "--bios", d + "/bios/openbios.bin",
+                      "--memcard-dir", d + "/saves",
+                      "--no-launcher"};
+              }
+
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  Pad.chdir(MainActivity.dir().getAbsolutePath());
+                  addContentView(new TouchView(this), new ViewGroup.LayoutParams(-1, -1));
+              }
+          }
+          EOF
+
+          cat > $J/TouchView.java <<'EOF'
+          package com.mohu.recomp;
+
+          import android.content.Context;
+          import android.graphics.*;
+          import android.view.*;
+
+          final class TouchView extends View {
+              // label, x (from left if >0, from right if <0), y (fraction), radius,
+              // SDL button (>=0) or trigger axis (-4 / -5)
+              private static final Object[][] B = {
+                  {"▲", .17f, .55f, .075f, 11}, {"▼", .17f, .85f, .075f, 12},
+                  {"◀", .09f, .70f, .075f, 13}, {"▶", .25f, .70f, .075f, 14},
+                  {"✕", -.14f, .85f, .08f, 0}, {"○", -.06f, .70f, .08f, 1},
+                  {"□", -.22f, .70f, .08f, 2}, {"△", -.14f, .55f, .08f, 3},
+                  {"L1", .08f, .28f, .065f, 9}, {"L2", .08f, .11f, .065f, -4},
+                  {"R1", -.08f, .28f, .065f, 10}, {"R2", -.08f, .11f, .065f, -5},
+                  {"SEL", .42f, .92f, .055f, 4}, {"START", -.42f, .92f, .055f, 6},
+              };
+              private final boolean[] held = new boolean[B.length];
+              private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+              TouchView(Context c) { super(c); p.setTextAlign(Paint.Align.CENTER); }
+
+              private float x(Object[] b) {
+                  float f = (float) b[1];
+                  return f > 0 ? f * getWidth() : (1 + f) * getWidth();
+              }
+
+              @Override protected void onDraw(Canvas c) {
+                  for (int i = 0; i < B.length; i++) {
+                      float r = (float) B[i][3] * getHeight(), cy = (float) B[i][2] * getHeight();
+                      p.setColor(held[i] ? 0x99FFFFFF : 0x44FFFFFF);
+                      c.drawCircle(x(B[i]), cy, r, p);
+                      p.setColor(0xDDFFFFFF);
+                      p.setTextSize(r * .7f);
+                      c.drawText((String) B[i][0], x(B[i]), cy + r * .25f, p);
+                  }
+              }
+
+              @Override public boolean onTouchEvent(MotionEvent e) {
+                  int a = e.getActionMasked();
+                  boolean end = a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL;
+                  for (int i = 0; i < B.length; i++) {
+                      boolean on = false;
+                      for (int k = 0; k < e.getPointerCount() && !end; k++) {
+                          if (a == MotionEvent.ACTION_POINTER_UP && k == e.getActionIndex()) continue;
+                          float dx = e.getX(k) - x(B[i]);
+                          float dy = e.getY(k) - (float) B[i][2] * getHeight();
+                          float r = (float) B[i][3] * getHeight() * 1.25f;
+                          on |= dx * dx + dy * dy <= r * r;
+                      }
+                      if (on == held[i]) continue;
+                      held[i] = on;
+                      int id = (int) B[i][4];
+                      if (id >= 0) Pad.button(id, on);
+                      else Pad.axis(-id, on ? 32767 : -32768);
+                  }
+                  invalidate();
+                  return true;
+              }
+          }
+          EOF
+
+          cat > $APP/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"/>
+              <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29"/>
+              <uses-permission android:name="android.permission.VIBRATE"/>
+              <application android:label="MOH Underground" android:requestLegacyExternalStorage="true"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:screenOrientation="sensorLandscape">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <activity android:name=".GameActivity" android:exported="false"
+                      android:screenOrientation="sensorLandscape"
+                      android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|uiMode|navigation|smallestScreenSize"/>
+              </application>
+          </manifest>
+          EOF
+
+          cat > apk/settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'mohu'
+          include ':app'
+          EOF
+          cat > apk/app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+              namespace 'com.mohu.recomp'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'com.mohu.recomp'
+                  minSdk 26
+                  targetSdk 35
+                  versionCode 1
+                  versionName '0.1'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          EOF
+
+      - name: Assemble APK
+        run: gradle -p apk assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MOHU-apk
+          path: apk/app/build/outputs/apk/debug/*.apk
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs
+          path: '*.log'
+          if-no-files-found: ignore
