@@ -66,6 +66,7 @@ jobs:
             CC="$TC/aarch64-linux-android$API-clang" AR="$TC/llvm-ar" \
             libucontext.a
           test -f /tmp/uc/libucontext.a
+          "$TC/llvm-nm" -g --defined-only /tmp/uc/libucontext.a | grep -i context || true
 
       - name: Patch project for Android
         run: |
@@ -73,15 +74,24 @@ jobs:
           cat > android/ucontext_compat.h <<'EOF'
           #pragma once
           #include <ucontext.h>
-          int getcontext(ucontext_t *);
-          int setcontext(const ucontext_t *);
-          int swapcontext(ucontext_t *, const ucontext_t *);
-          void makecontext(ucontext_t *, void (*)(), int, ...);
+
+          #if defined(__ANDROID__)
+          int libucontext_getcontext(ucontext_t *);
+          int libucontext_setcontext(const ucontext_t *);
+          int libucontext_swapcontext(ucontext_t *, const ucontext_t *);
+          void libucontext_makecontext(ucontext_t *, void (*)(void), int, ...);
+
+          #define getcontext  libucontext_getcontext
+          #define setcontext  libucontext_setcontext
+          #define swapcontext libucontext_swapcontext
+          #define makecontext libucontext_makecontext
+          #endif
           EOF
 
           cat > android/gles_compat.c <<'EOF'
           #include <GLES3/gl3.h>
           #include <stddef.h>
+          #include <stdarg.h>
           #include <ucontext.h>
 
           void glClearDepth(double depth) {
@@ -95,11 +105,25 @@ jobs:
           extern int libucontext_getcontext(ucontext_t *);
           extern int libucontext_setcontext(const ucontext_t *);
           extern int libucontext_swapcontext(ucontext_t *, const ucontext_t *);
-          extern void libucontext_makecontext(ucontext_t *, void (*)(), int, ...);
+          extern void libucontext_makecontext(ucontext_t *, void (*)(void), int, ...);
 
-          __attribute__((weak)) int getcontext(ucontext_t *ucp) { return libucontext_getcontext(ucp); }
-          __attribute__((weak)) int setcontext(const ucontext_t *ucp) { return libucontext_setcontext(ucp); }
-          __attribute__((weak)) int swapcontext(ucontext_t *oucp, const ucontext_t *ucp) { return libucontext_swapcontext(oucp, ucp); }
+          void makecontext_va_bridge(ucontext_t *ucp, void (*func)(void), int argc, ...) {
+              va_list ap;
+              va_start(ap, argc);
+              if (argc == 0) {
+                  libucontext_makecontext(ucp, func, 0);
+              } else if (argc == 1) {
+                  unsigned int a0 = va_arg(ap, unsigned int);
+                  libucontext_makecontext(ucp, func, 1, a0);
+              } else if (argc == 2) {
+                  unsigned int a0 = va_arg(ap, unsigned int);
+                  unsigned int a1 = va_arg(ap, unsigned int);
+                  libucontext_makecontext(ucp, func, 2, a0, a1);
+              } else {
+                  libucontext_makecontext(ucp, func, 0);
+              }
+              va_end(ap);
+          }
           EOF
 
           cat > android/android_pad.c <<'EOF'
