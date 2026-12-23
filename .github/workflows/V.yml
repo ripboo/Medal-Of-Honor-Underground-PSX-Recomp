@@ -79,6 +79,29 @@ jobs:
           void makecontext(ucontext_t *, void (*)(), int, ...);
           EOF
 
+          cat > android/gles_compat.c <<'EOF'
+          #include <GLES3/gl3.h>
+          #include <stddef.h>
+          #include <ucontext.h>
+
+          void glClearDepth(double depth) {
+              glClearDepthf((float)depth);
+          }
+
+          void glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, void *pixels) {
+              (void)target; (void)level; (void)format; (void)type; (void)pixels;
+          }
+
+          extern int libucontext_getcontext(ucontext_t *);
+          extern int libucontext_setcontext(const ucontext_t *);
+          extern int libucontext_swapcontext(ucontext_t *, const ucontext_t *);
+          extern void libucontext_makecontext(ucontext_t *, void (*)(), int, ...);
+
+          __attribute__((weak)) int getcontext(ucontext_t *ucp) { return libucontext_getcontext(ucp); }
+          __attribute__((weak)) int setcontext(const ucontext_t *ucp) { return libucontext_setcontext(ucp); }
+          __attribute__((weak)) int swapcontext(ucontext_t *oucp, const ucontext_t *ucp) { return libucontext_swapcontext(oucp, ucp); }
+          EOF
+
           cat > android/android_pad.c <<'EOF'
           #include <jni.h>
           #include <unistd.h>
@@ -258,9 +281,11 @@ jobs:
           cat >> CMakeLists.txt <<'EOF'
 
           if(ANDROID)
-              target_sources(psx-runtime PRIVATE android/android_pad.c)
+              target_sources(psx-runtime PRIVATE android/android_pad.c android/gles_compat.c)
               set_target_properties(psx-runtime PROPERTIES OUTPUT_NAME main)
-              target_link_libraries(psx-runtime PRIVATE log android GLESv3)
+              target_link_libraries(psx-runtime PRIVATE
+                  -Wl,--whole-archive /tmp/uc/libucontext.a -Wl,--no-whole-archive
+                  log android GLESv3)
               set_property(SOURCE "${PSXRECOMP_ROOT}/runtime/src/psx_fiber.c" APPEND_STRING PROPERTY
                   COMPILE_FLAGS " -include ${CMAKE_CURRENT_SOURCE_DIR}/android/ucontext_compat.h")
           endif()
