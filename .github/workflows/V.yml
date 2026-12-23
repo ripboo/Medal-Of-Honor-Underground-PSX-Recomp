@@ -123,6 +123,7 @@ jobs:
           EOF
 
           python3 - <<'EOF'
+          import re
           from pathlib import Path
 
           p = Path('psxrecomp/runtime/runtime.cmake')
@@ -166,6 +167,92 @@ jobs:
           ]:
               if gl_cmake.exists():
                   gl_cmake.write_text(clean_gl)
+
+          # 1. slot_store.cpp: replace uncompress2(..., &source) with uncompress(..., source)
+          slot_store = Path('psxrecomp/external/shared-cores/recomp-persistence-core/src/slot_store.cpp')
+          if slot_store.exists():
+              ss = slot_store.read_text()
+              ss = re.sub(
+                  r'uncompress2\(([^,]+),\s*([^,]+),\s*([^,]+),\s*&([^)]+)\)',
+                  r'uncompress(\1, \2, \3, \4)',
+                  ss,
+              )
+              slot_store.write_text(ss)
+
+          # 2. host_session_nonce.c: avoid getrandom() on Android API < 28
+          nonce = Path('psxrecomp/runtime/src/host_session_nonce.c')
+          if nonce.exists():
+              nonce.write_text("""#include "host_session_nonce.h"
+          #include <string.h>
+          #if defined(_WIN32)
+          #include <windows.h>
+          #include <bcrypt.h>
+          #elif defined(__ANDROID__)
+          #include <stdlib.h>
+          #include <fcntl.h>
+          #include <unistd.h>
+          #include <errno.h>
+          #elif defined(__linux__)
+          #include <sys/random.h>
+          #include <errno.h>
+          #elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+          #include <stdlib.h>
+          #endif
+
+          int psx_host_session_nonce(uint8_t out[16]){
+              uint8_t bytes[16];if(!out)return 0;
+          #if defined(_WIN32)
+              if(BCryptGenRandom(NULL,bytes,sizeof bytes,BCRYPT_USE_SYSTEM_PREFERRED_RNG)!=0)return 0;
+          #elif defined(__ANDROID__)
+          #if defined(__ANDROID_API__) && __ANDROID_API__ >= 28
+              arc4random_buf(bytes,sizeof bytes);
+          #else
+              int fd=open("/dev/urandom",O_RDONLY|O_CLOEXEC);
+              if(fd<0)return 0;
+              size_t at=0;
+              while(at<sizeof bytes){
+                  ssize_t n=read(fd,bytes+at,sizeof bytes-at);
+                  if(n<0&&errno==EINTR)continue;
+                  if(n<=0){close(fd);return 0;}
+                  at+=(size_t)n;
+              }
+              close(fd);
+          #endif
+          #elif defined(__linux__)
+              size_t at=0;while(at<sizeof bytes){ssize_t n=getrandom(bytes+at,sizeof bytes-at,0);
+                  if(n<0&&errno==EINTR)continue;
+                  if(n<=0)return 0;
+                  at+=(size_t)n;}
+          #elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+              arc4random_buf(bytes,sizeof bytes);
+          #else
+              return 0;
+          #endif
+              unsigned any=0;for(unsigned i=0;i<sizeof bytes;++i)any|=bytes[i];
+              if(!any)return 0;
+              memcpy(out,bytes,sizeof bytes);return 1;
+          }
+          """)
+
+          # 3. dma.c: replace timespec_get(&ts, TIME_UTC) with clock_gettime on Android
+          dma = Path('psxrecomp/runtime/src/dma.c')
+          if dma.exists():
+              dc = dma.read_text()
+              old_ts = "struct timespec ts; timespec_get(&ts, TIME_UTC);   /* C11; diagnostics only */"
+              new_ts = """struct timespec ts;
+          #if defined(__ANDROID__)
+              clock_gettime(CLOCK_MONOTONIC, &ts);
+          #else
+              timespec_get(&ts, TIME_UTC);   /* C11; diagnostics only */
+          #endif"""
+              if old_ts in dc:
+                  dc = dc.replace(old_ts, new_ts, 1)
+              else:
+                  dc = dc.replace(
+                      'timespec_get(&ts, TIME_UTC);',
+                      '#if defined(__ANDROID__)\n    clock_gettime(CLOCK_MONOTONIC, &ts);\n#else\n    timespec_get(&ts, TIME_UTC);\n#endif',
+                  )
+              dma.write_text(dc)
           EOF
 
           cat >> CMakeLists.txt <<'EOF'
